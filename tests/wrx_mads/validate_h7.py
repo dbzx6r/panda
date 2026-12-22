@@ -323,6 +323,8 @@ class Emu(Machine):
     yield self
 
   def xfer2(self, data):
+    if data[0] == 0x81:
+      self.read_id = struct.unpack_from("<I", data, 1)[0]
     addr, n = self.u32(0x40020464), self.u32(0x4002045C)
     assert 1 <= n <= 4096 and 1 <= len(data) <= 4096
     reply = self.read(addr, min(n, len(data))).ljust(len(data), b"\0")
@@ -387,6 +389,16 @@ def angle(pack, active=True, bus=0):
   return pack("ES_LKAS_ANGLE", bus, {"LKAS_Output": 0.1 if active else 0.0, "LKAS_Request": active, "SET_3": 3})
 
 
+def angle_packet(p, frame, acc=False, age_us=0):
+  assert frame[0] == 0x124 and frame[2] == 0 and frame[1][1] & 0x10
+  p._handle.bulkRead(0x81, 16384)
+  return struct.pack("<IIB8s", p._handle.dev.read_id, age_us, 2 if acc else 1, frame[1])
+
+
+def send_active(p, frame, acc=False):
+  p._handle.bulkWrite(0x83, angle_packet(p, frame, acc))
+
+
 def armed(flipped=False, acc=False):
   m, p = configured(flipped)
   assert p.health()["safety_param"] == 0x109
@@ -432,11 +444,13 @@ def trial(flipped, event):
   m.write32(base + TXFQS, FULL)
   hostpack = CANPacker("subaru_global_2017_generated").make_can_msg
   f = angle(hostpack)
-  p.can_send(*f)
+  if acc:
+    m.tick(360100)  # Fresh source after the ACC rising edge at 360000.
+  send_active(p, f, acc)
   assert len(m.order) == 1 and m.order[-1][0] == 2 and m.u32(base + 0xCC) == 2, (event, m.order, p.health())
   assert len(p.can_recv()) == 1
   # Another command cannot occupy the same cycle or wait in the ordinary ring.
-  p.can_send(*f)
+  send_active(p, f, acc)
   assert len(m.order) == 1 and p.can_recv() == [(f[0], f[1], 192)]
   m.tick(361000)
   if event == "heartbeat":
@@ -480,6 +494,45 @@ def trial(flipped, event):
   assert sum(k == 2 for k, _ in m.order) == 1 and len([f for f in m.tx if f[0] == 0x124 and f[2] == 0]) == len(m.order)
   assert tx_stats(p, 2) == TxStats(1, 1, 0, 1, 0, 0, 0, 0, 0)
   print("PASS", flipped, event)
+
+
+def source_checks(flipped):
+  frame = angle(CANPacker("subaru_global_2017_generated").make_can_msg)
+  m, p, pack = armed(flipped)
+  p.can_send(*frame)
+  assert not m.order  # untagged active frame
+  old = angle_packet(p, frame)
+  p._handle.bulkRead(0x81, 16384)
+  p._handle.bulkWrite(0x83, old)
+  assert not m.order
+  send_active(p, frame, True)
+  assert not m.order
+  # Expiry is inclusive even if the camera interval is still open.
+  late = angle_packet(p, frame, age_us=99000)
+  m.tick(361000)
+  p._handle.bulkWrite(0x83, late)
+  assert not m.order
+  m.hold = 2
+  p._handle.bulkWrite(0x83, angle_packet(p, frame, age_us=99000))
+  assert len(m.order) == 1 and m.u32(0x40000034) == 362000
+  m.tick(362000)
+  m.call("wrx_deadline")
+  assert tx_stats(p, 2).cancelled == 1
+
+  m, p, pack = armed(flipped)
+  old = angle_packet(p, frame)
+  m.tick(361000)
+  m.inject(pack("ES_Status", 1, {"Cruise_Activated": True}))
+  assert p.health()["controls_allowed"]
+  p._handle.bulkWrite(0x83, old)
+  assert not m.order
+  m.tick(362000)
+  # Even matching the new owner cannot renew a pre-transition source.
+  p._handle.bulkWrite(0x83, angle_packet(p, frame, True, 2000))
+  assert not m.order
+  send_active(p, frame, True)
+  assert len(m.order) == 1
+  print("PASS source age, superseded read, untagged request and cruise transfer", flipped)
 
 
 def policy_selection():
@@ -583,7 +636,7 @@ def cancel_race(flipped):
   m, p, pack = armed(flipped)
   m.hold = 2
   m.late = True
-  p.can_send(*angle(CANPacker("subaru_global_2017_generated").make_can_msg))
+  send_active(p, angle(CANPacker("subaru_global_2017_generated").make_can_msg))
   base = CANS[m.destination]
   assert m.u32(base + 0xCC) == 2
   cam = angle(pack, True, 2)
@@ -606,7 +659,7 @@ def completed_before_cancel(flipped):
   m, p, pack = armed(flipped)
   m.hold = 2
   m.finish_before_cancel = True
-  p.can_send(*angle(CANPacker("subaru_global_2017_generated").make_can_msg))
+  send_active(p, angle(CANPacker("subaru_global_2017_generated").make_can_msg))
   m.inject(pack("Steering_Torque", 0, {"Steer_Torque_Sensor": 81}))
   assert tx_stats(p, 2) == TxStats(1, 1, 0, 0, 1, 0, 0, 0, 0)
   print("PASS transmit just before cancellation", flipped)
@@ -616,7 +669,7 @@ def overlapping_cancels(flipped):
   m, p, pack = armed(flipped)
   m.hold = 3
   m.late = True
-  p.can_send(*angle(CANPacker("subaru_global_2017_generated").make_can_msg))
+  send_active(p, angle(CANPacker("subaru_global_2017_generated").make_can_msg))
   m.tick(361000)
   m.inject(angle(pack, True, 2))
   m.tick(381000)
@@ -651,7 +704,7 @@ def lost_status(flipped):
 def can_reset(flipped):
   m, p, _ = armed(flipped)
   m.hold = 2
-  p.can_send(*angle(CANPacker("subaru_global_2017_generated").make_can_msg))
+  send_active(p, angle(CANPacker("subaru_global_2017_generated").make_can_msg))
   m.configuring = True
   m.call("can_clear_send", CANS[1], 1)
   # A reset of another controller and a rate-limited reset do not retire this TX.
@@ -688,6 +741,7 @@ def remap(flipped):
 if __name__ == "__main__":
   policy_selection()
   for orientation in (False, True):
+    source_checks(orientation)
     factory_priority(orientation)
     factory_blocked(orientation)
     cancel_race(orientation)

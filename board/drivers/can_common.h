@@ -167,7 +167,7 @@ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
   bool tx_allowed = skip_tx_hook;
 #ifdef WRX_MADS_VALIDATION
   if (safety.m_mads_state.system_enabled && (to_push->addr == MSG_SUBARU_ES_LKAS_ANGLE) && (bus_number == SUBARU_MAIN_BUS)) {
-    if (!skip_tx_hook && wrx_host_send(to_push)) {
+    if (!skip_tx_hook && wrx_host_send(to_push, NULL)) {
       return;
     }
     tx_allowed = false;
@@ -194,6 +194,26 @@ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
     rx_buffer_overflow += can_push(&can_rx_q, to_push) ? 0U : 1U;
   }
 }
+
+#ifdef WRX_MADS_VALIDATION
+static void wrx_write_angle(const uint8_t *data, uint16_t len) {
+  if (len == sizeof(WrxAngle)) {
+    WrxAngle angle;
+    (void)memcpy(&angle, data, sizeof(angle));
+    CANPacket_t msg = {.addr = MSG_SUBARU_ES_LKAS_ANGLE, .bus = SUBARU_MAIN_BUS, .data_len_code = 8U};
+    (void)memcpy(msg.data, angle.data, sizeof(angle.data));
+    can_set_checksum(&msg);
+    if (!wrx_host_send(&msg, &angle)) {
+      safety_tx_blocked += 1U;
+      msg.rejected = 1U;
+      can_set_checksum(&msg);
+      rx_buffer_overflow += can_push(&can_rx_q, &msg) ? 0U : 1U;
+    }
+  } else {
+    safety_tx_blocked += 1U;
+  }
+}
+#endif
 
 bool is_speed_valid(uint32_t speed, const uint32_t *all_speeds, uint8_t len) {
   bool ret = false;

@@ -6,6 +6,15 @@
 #define WRX_FACTORY_TX 1U
 #define WRX_HOST_TX 2U
 #define WRX_CAMERA_PERIOD_US 20000U
+#define WRX_SOURCE_LIMIT_US 100000U
+
+// SPI 0x83 only. The on-wire CAN frame never contains transport metadata.
+typedef struct {
+  uint32_t read_id;
+  uint32_t age_us;
+  uint8_t owner;  // 1 independent, 2 cruise
+  uint8_t data[8];
+} __attribute__((packed)) WrxAngle;
 
 typedef struct {
   bool seen;
@@ -15,9 +24,24 @@ typedef struct {
   bool host_acc;
   uint8_t counter;
   uint32_t camera_ts;
+  uint32_t host_limit_us;
+  uint32_t read_id;
+  uint32_t read_ts;
+  bool read_valid;
+  bool acc;
+  bool recent_edge;
+  uint32_t edge_ts;
 } WrxTx;
 
 static WrxTx wrx_tx;
+
+// Use the existing CAN read as a common time reference. Panda records it
+// before the host receives the response, so the estimated age rounds up.
+static void wrx_note_read(uint32_t id) {
+  wrx_tx.read_id = id;
+  wrx_tx.read_ts = microsecond_timer_get();
+  wrx_tx.read_valid = true;
+}
 
 // Diagnostic state survives safety mode changes. Only the H7 validation
 // target exposes these counters. They do not participate in authorization.
@@ -144,6 +168,17 @@ static void wrx_cancel_factory(void) {
 // Called with interrupts masked and safety MPU open. Do not re-run the
 // stateful angle/rate checks on an already admitted packet.
 static void wrx_check_pending(void) {
+  const uint32_t now = microsecond_timer_get();
+  if (safety_get_ts_elapsed(now, wrx_tx.read_ts) >= WRX_SOURCE_LIMIT_US) {
+    wrx_tx.read_valid = false;
+  }
+  if (wrx_tx.acc != safety.wrx_cruise.acc) {
+    wrx_tx.acc = safety.wrx_cruise.acc;
+    wrx_tx.edge_ts = now;
+    wrx_tx.recent_edge = true;
+  } else if (safety_get_ts_elapsed(now, wrx_tx.edge_ts) >= WRX_SOURCE_LIMIT_US) {
+    wrx_tx.recent_edge = false;
+  }
   if (safety.m_mads_state.system_enabled && ((wrx_main_can()->TXBRP & (WRX_FACTORY_TX | WRX_HOST_TX)) != 0U)) {
     safety_ts = microsecond_timer_get();
     if (safety_get_ts_elapsed(safety_ts, wrx_tx.camera_ts) >= WRX_CAMERA_PERIOD_US) {
@@ -154,7 +189,7 @@ static void wrx_check_pending(void) {
       bool allowed_b = wrx_lateral_allowed() && (wrx_tx.host_acc == safety.wrx_cruise.acc);
       current_copy = &safety_a;
       bool allowed_a = wrx_lateral_allowed() && (wrx_tx.host_acc == safety.wrx_cruise.acc);
-      if (!allowed_a || !allowed_b) {
+      if (!allowed_a || !allowed_b || (safety_get_ts_elapsed(safety_ts, wrx_tx.camera_ts) >= wrx_tx.host_limit_us)) {
         wrx_cancel_host();
       }
     }
@@ -172,7 +207,7 @@ static void wrx_deadline(void) {
   mpu_safety_close();
 }
 
-static void wrx_submit(const CANPacket_t *msg, bool factory) {
+static bool wrx_submit(const CANPacket_t *msg, bool factory) {
   const uint8_t num = CAN_NUM_FROM_BUS_NUM(SUBARU_MAIN_BUS);
   FDCAN_GlobalTypeDef *can = CANIF_FROM_CAN_NUM(num);
   const uint32_t base = FDCAN_START_ADDRESS + (num * FDCAN_OFFSET) + (FDCAN_RX_FIFO_0_EL_CNT * FDCAN_RX_FIFO_0_EL_SIZE);
@@ -183,6 +218,11 @@ static void wrx_submit(const CANPacket_t *msg, bool factory) {
   BYTE_ARRAY_TO_WORD(tx->data_word[1], &msg->data[4]);
   WrxTxMonitor *mon = factory ? &wrx_factory_monitor : &wrx_host_monitor;
   wrx_observe_tx(mon, true);
+  // Check after staging the bytes, before committing the buffer to CAN.
+  if (!factory && (safety_get_ts_elapsed(microsecond_timer_get(), wrx_tx.camera_ts) >= wrx_tx.host_limit_us)) {
+    wrx_require_inactive();
+    return false;
+  }
   mon->can_num = num;
   mon->cancel_requested = false;
   mon->stats.submitted++;
@@ -197,6 +237,7 @@ static void wrx_submit(const CANPacket_t *msg, bool factory) {
   echo.returned = 1U;
   can_set_checksum(&echo);
   rx_buffer_overflow += can_push(&can_rx_q, &echo) ? 0U : 1U;
+  return true;
 }
 
 // Process the actual camera payload in the RX interrupt. The generic
@@ -230,7 +271,7 @@ static void wrx_camera_rx(const CANPacket_t *msg, bool valid, uint8_t num) {
     MICROSECOND_TIMER->CCR1 = wrx_tx.camera_ts + WRX_CAMERA_PERIOD_US;
     if ((wrx_main_can()->TXBRP & WRX_FACTORY_TX) == 0U) {
       wrx_tx.factory_active = request;
-      wrx_submit(msg, true);
+      (void)wrx_submit(msg, true);
       can_health[num].total_fwd_cnt += 1U;
     } else {
       // Do not overwrite a pending frame or replay missed requests later.
@@ -242,16 +283,36 @@ static void wrx_camera_rx(const CANPacket_t *msg, bool valid, uint8_t num) {
   }
 }
 
-static bool wrx_host_send(CANPacket_t *msg) {
+static bool wrx_host_send(CANPacket_t *msg, const WrxAngle *angle) {
   bool sent = false;
   mpu_safety_open();
   wrx_check_pending();
-  const bool valid = wrx_angle_format(msg) && can_check_checksum(msg) && (msg->bus == SUBARU_MAIN_BUS);
-  if (valid && !GET_BIT(msg, 12U) && wrx_tx.host_active) {
+  const bool active = GET_BIT(msg, 12U);
+  bool valid = safety.m_mads_state.system_enabled && wrx_angle_format(msg) && can_check_checksum(msg) &&
+               (msg->bus == SUBARU_MAIN_BUS) && (active == (angle != NULL));
+  uint32_t limit = WRX_CAMERA_PERIOD_US;
+  if (valid && active) {
+    const uint32_t now = microsecond_timer_get();
+    const uint32_t elapsed = safety_get_ts_elapsed(now, wrx_tx.read_ts);
+    const bool acc = safety.wrx_cruise.acc;
+    valid = wrx_tx.read_valid && (angle->read_id == wrx_tx.read_id) &&
+            (angle->owner == (acc ? 2U : 1U)) && (safety_b.state.wrx_cruise.acc == acc) &&
+            (angle->age_us < WRX_SOURCE_LIMIT_US) && (elapsed < (WRX_SOURCE_LIMIT_US - angle->age_us));
+    if (valid) {
+      const uint32_t age = angle->age_us + elapsed;
+      // Even a switch away and back invalidates a pre-transition source.
+      valid = !wrx_tx.recent_edge || (age < safety_get_ts_elapsed(now, wrx_tx.edge_ts));
+      const uint32_t until_expiry = WRX_SOURCE_LIMIT_US - age;
+      limit = MIN(limit, safety_get_ts_elapsed(now, wrx_tx.camera_ts) + until_expiry);
+    }
+  }
+  // One decision per read, including a rejection or an inactive withdrawal.
+  wrx_tx.read_valid = false;
+  if (valid && !active && wrx_tx.host_active) {
     wrx_cancel_host();
   }
   if (valid && wrx_tx.host_slot && ((wrx_main_can()->TXBRP & (WRX_FACTORY_TX | WRX_HOST_TX)) == 0U) &&
-      (safety_get_ts_elapsed(microsecond_timer_get(), wrx_tx.camera_ts) < WRX_CAMERA_PERIOD_US)) {
+      (safety_get_ts_elapsed(microsecond_timer_get(), wrx_tx.camera_ts) < limit)) {
     // Preserve the camera's counter sequence across handoff. Only the
     // counter and its checksum change. The stock angle and request pass
     // through both TX hooks on the actual payload before submission.
@@ -260,15 +321,13 @@ static bool wrx_host_send(CANPacket_t *msg) {
     wire.data[0] = (uint8_t)subaru_compute_checksum(&wire);
     can_set_checksum(&wire);
     wrx_tx.host_slot = false;
-    MICROSECOND_TIMER->CCR1 = wrx_tx.camera_ts + WRX_CAMERA_PERIOD_US;
+    wrx_tx.host_limit_us = limit;
+    MICROSECOND_TIMER->CCR1 = wrx_tx.camera_ts + limit;
     if (safety_tx_hook(&wire)) {
-      if (safety_get_ts_elapsed(microsecond_timer_get(), wrx_tx.camera_ts) < WRX_CAMERA_PERIOD_US) {
-        wrx_tx.host_active = GET_BIT(&wire, 12U);
+      sent = wrx_submit(&wire, false);
+      if (sent) {
+        wrx_tx.host_active = active;
         wrx_tx.host_acc = safety.wrx_cruise.acc;
-        wrx_submit(&wire, false);
-        sent = true;
-      } else {
-        wrx_require_inactive();
       }
     }
   }

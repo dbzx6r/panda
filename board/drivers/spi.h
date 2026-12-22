@@ -62,6 +62,11 @@ uint16_t llspi_rx_count(void);
 
 static bool spi_can_tx_ready = false;
 
+#ifdef WRX_MADS_VALIDATION
+static void wrx_note_read(uint32_t id);
+static void wrx_write_angle(const uint8_t *data, uint16_t len);
+#endif
+
 // Handle one endpoint. Returns whether to ACK, and writes the response data length
 static bool spi_handle_endpoint(uint8_t endpoint, const uint8_t *data, uint16_t data_len, uint16_t max_resp_len,
                                 uint8_t *resp, uint16_t *resp_len) {
@@ -81,6 +86,11 @@ static bool spi_handle_endpoint(uint8_t endpoint, const uint8_t *data, uint16_t 
   } else if (endpoint == 2U) {
     comms_endpoint2_write(data, data_len);
     ack = true;
+#ifdef WRX_MADS_VALIDATION
+  } else if (endpoint == 0x83U) {
+    wrx_write_angle(data, data_len);
+    ack = true;
+#endif
   } else if (endpoint == 3U) {
     // NACK while the CAN TX buffers are full, the host retries
     if (spi_can_tx_ready) {
@@ -130,6 +140,11 @@ static uint16_t spi_process_request(uint16_t n) {
     uint16_t data_len = 0U;
     bool ack = spi_handle_endpoint(req.endpoint, &spi_buf_rx[sizeof(req)], req.tx_len, max_data_len,
                                    &spi_buf_tx[sizeof(spi_resp_header_t)], &data_len);
+#ifdef WRX_MADS_VALIDATION
+    if (ack && (req.endpoint == 0x81U)) {
+      wrx_note_read(req.id);
+    }
+#endif
     // like USB, a response is cut off at what the host reads
     data_len = ack ? MIN(data_len, max_data_len) : 0U;
     spi_resp_header_t resp = {
