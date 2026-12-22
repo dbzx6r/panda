@@ -223,6 +223,14 @@ bool llcan_init(FDCAN_GlobalTypeDef *FDCANx) {
     // Messages for INT1 (Only TFE works?)
     FDCANx->ILS |= FDCAN_ILS_TFEL;
     FDCANx->IE |= FDCAN_IE_TFEE; // Tx FIFO empty
+#ifdef WRX_MADS_VALIDATION
+    // Wake a waiting EyeSight frame on buffer 0 completion or cancellation
+    // even when other CAN and SPI traffic stops.
+    FDCANx->ILS |= FDCAN_ILS_TCL | FDCAN_ILS_TCFL;
+    FDCANx->IE |= FDCAN_IE_TCE | FDCAN_IE_TCFE;
+    register_set(&FDCANx->TXBTIE, WRX_FACTORY_TX, 0xFFFFFFFFU);
+    register_set(&FDCANx->TXBCIE, WRX_FACTORY_TX, 0xFFFFFFFFU);
+#endif
 
     fdcan_track_config(FDCANx);
     ret = fdcan_exit_init(FDCANx);

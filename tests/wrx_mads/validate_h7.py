@@ -46,6 +46,7 @@ TXRAM = tuple(0x4000AC00 + i * 3384 + 46 * 72 for i in range(3))
 IR, TXFQS, TXBAR, FULL, TFE = 0x50, 0xC4, 0xD0, 1 << 21, 1 << 11
 # Offset of each UInt32 in the packed can_health_t (64 bytes, board/health.h).
 TX_CNT, FWD_CNT, CHECKSUM_ERR = 25, 33, 37
+TC, TCF = 1 << 9, 1 << 10
 SP, STOP = 0x20020000, 0x080F0000
 SIZE = 72
 
@@ -163,7 +164,7 @@ class Machine:
         self.write32(base + 0xA4, 0 if n == 1 else ((value + 1) % 44 << 8) | (n - 1))
         return
       if addr == base + IR:
-        assert size == 4 and value in (0, 1, TFE, 8, 9, 1 << 25)
+        assert size == 4 and value in (0, 1, TFE, TFE | TC, TFE | TCF, TFE | TC | TCF, 8, 9, 1 << 25)
         self.irq_flags[i] &= ~value
         return
       if TXRAM[i] <= addr < TXRAM[i] + 16:
@@ -592,6 +593,16 @@ def factory_priority(flipped):
   print("PASS factory priority and counter wrap", flipped)
 
 
+def factory_irq(m, flags):
+  base = CANS[m.destination]
+  assert m.u32(base + 0x54) & flags == flags  # IE
+  assert m.u32(base + 0x58) & flags == flags  # ILS
+  assert m.u32(base + 0xE0) == 1 and m.u32(base + 0xE4) == 1
+  m.write32(base + IR, flags | 1)  # Unrelated RX must survive acknowledgement.
+  m.call(f"FDCAN{m.destination + 1}_IT1_IRQ_Handler")
+  assert m.irq_flags[m.destination] == 1
+
+
 def factory_blocked(flipped):
   m, p = configured(flipped)
   base = CANS[m.destination]
@@ -610,26 +621,87 @@ def factory_blocked(flipped):
   m.call("wrx_deadline")
   assert m.cancels == 1 and m.u32(base + 0xCC) == 1
   # The deadline has elapsed but hardware has not finished cancellation.
-  m.expected_overflow = 1
-  assert not m.inject(angle(pack, False, 2))
+  release = angle(pack, False, 2)
+  assert not m.inject(release)
   assert m.u32(base + 0xCC) == 1
   assert tx_stats(p, 1) == TxStats(1, 1, 0, 0, 0, 0, 0, 1, 0)
   m.tick(10200)
   m.finish_tx(1, sent=False, cancelled=True)
   m.hold = 0
   m.late = False
-  p.can_send(*angle(hostpack, False))
-  assert m.order == [(1, request[1])]
-  # Only the next fresh release may be submitted. Never replay the missed one.
-  m.tick(30000)
-  release = angle(pack, False, 2)
-  assert m.inject(release) == [(0x124, release[1], 0)]
+  # No other SPI or CAN input is required. The first release is still fresh.
+  factory_irq(m, TCF)
+  assert m.u32(0x40000034) == 30000
   assert m.order == [(1, request[1]), (1, release[1])]
   p.can_send(*angle(hostpack, False))
   assert len(m.order) == 2
   result = tx_stats(p, 1)
   assert result == TxStats(2, 1, 1, 1, 0, 0, 0, 0, 200), result
+  m.tick(30000)
+  assert not m.inject(angle(pack, False, 2))
   print("PASS blocked factory release and timer wrap", flipped)
+
+
+def factory_waiting(flipped, case):
+  m, p = configured(flipped)
+  pack = CANPacker("subaru_global_2017_generated").make_can_msg
+  base = CANS[m.destination]
+  m.hold = 1
+  m.late = True
+  m.tick(200000)
+  first = angle(pack, True, 2)
+  assert m.inject(first) == [(0x124, first[1], 0)]
+  m.tick(220000)
+  waiting = angle(pack, case != "reset", 2)
+  assert not m.inject(waiting)
+  assert m.u32(base + 0xCC) == 1 and m.u32(0x40000034) == 240000
+  m.tick(221000)
+  assert not m.inject(waiting)
+  assert m.u32(0x40000034) == 240000
+  expected = [(1, first[1])]
+  if case in ("invalid", "superseded", "conflict"):
+    m.expected_overflow = 1
+    newer = angle(pack, False, 2)
+    if case == "invalid":
+      assert not m.inject(newer, fd=True)
+    elif case == "conflict":
+      body = bytearray(waiting[1])
+      body[1] ^= 0x10
+      body[0] = (0x25 + sum(body[1:])) & 255
+      assert not m.inject((0x124, bytes(body), 2))
+    else:
+      assert not m.inject(newer)
+      expected.append((1, newer[1]))
+  elif case == "shutdown":
+    p.set_safety_mode(0)
+    assert m.u32(base + 0xCC) == 0
+    factory_irq(m, TCF)
+    assert m.order == expected
+    return
+  elif case == "remap":
+    m.call("can_set_orientation", int(not flipped))
+  elif case != "expired":
+    expected.append((1, waiting[1]))
+  m.tick(240000 if case == "expired" else 239999)
+  flags = {"sent": TC, "both": TC | TCF}.get(case, TCF)
+  m.finish_tx(1, sent=bool(flags & TC), cancelled=bool(flags & TCF))
+  m.hold = int(case == "reset")
+  factory_irq(m, flags)
+  factory_irq(m, flags)
+  assert m.order == expected, (case, m.order)
+  assert m.u32(m.sym["tx_buffer_overflow"]) == int(case in ("invalid", "expired", "remap", "superseded", "conflict"))
+  assert not any(tx_stats(p, 2))
+  if case == "reset":
+    assert m.u32(base + 0xCC) == 1
+    m.configuring = True
+    m.call("can_clear_send", base, m.destination)
+    m.configuring = False
+    assert tx_stats(p, 1).unknown == 1
+    m.hold = 0
+    m.tick(240000)
+    release = angle(pack, False, 2)
+    assert m.inject(release) == [(0x124, release[1], 0)]
+  print("PASS factory wait", case, flipped)
 
 
 def cancel_race(flipped):
@@ -744,6 +816,8 @@ if __name__ == "__main__":
     source_checks(orientation)
     factory_priority(orientation)
     factory_blocked(orientation)
+    for case in ("sent", "both", "expired", "invalid", "conflict", "superseded", "remap", "shutdown", "reset"):
+      factory_waiting(orientation, case)
     cancel_race(orientation)
     completed_before_cancel(orientation)
     overlapping_cancels(orientation)

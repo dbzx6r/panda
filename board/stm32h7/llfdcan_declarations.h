@@ -24,6 +24,7 @@
 #ifdef WRX_MADS_VALIDATION
 // Reserve one dedicated buffer per steering source in the same 47 elements.
 #define FDCAN_TX_DEDICATED_CNT 2UL
+#define WRX_FACTORY_TX 1U
 #else
 #define FDCAN_TX_DEDICATED_CNT 0UL
 #endif

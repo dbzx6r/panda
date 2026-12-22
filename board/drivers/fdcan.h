@@ -71,7 +71,12 @@ void update_can_health_pkt(uint8_t can_number, uint32_t ir_reg) {
 
   if (ir_reg != 0U) {
     // Clear error interrupts
+#ifdef WRX_MADS_VALIDATION
+    // IR is write-one-to-clear. Preserve concurrent TX and RX interrupts.
+    FDCANx->IR = ir_reg & (FDCAN_IR_PED | FDCAN_IR_PEA | FDCAN_IR_EP | FDCAN_IR_BO | FDCAN_IR_RF0L);
+#else
     FDCANx->IR |= (FDCAN_IR_PED | FDCAN_IR_PEA | FDCAN_IR_EP | FDCAN_IR_BO | FDCAN_IR_RF0L);
+#endif
     can_health[can_number].total_error_cnt += 1U;
     // Check for RX FIFO overflow
     if ((ir_reg & (FDCAN_IR_RF0L)) != 0U) {
@@ -96,7 +101,15 @@ void process_can(uint8_t can_number) {
     FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
     uint8_t bus_number = BUS_NUM_FROM_CAN_NUM(can_number);
 
+#ifdef WRX_MADS_VALIDATION
+    const uint32_t completed = FDCANx->IR & (FDCAN_IR_TC | FDCAN_IR_TCF);
+    FDCANx->IR = FDCAN_IR_TFE | completed;
+    if ((completed != 0U) && wrx_tx.factory_waiting && (FDCANx == wrx_main_can())) {
+      wrx_service_factory();
+    }
+#else
     FDCANx->IR |= FDCAN_IR_TFE; // Clear Tx FIFO Empty flag
+#endif
 
     if ((FDCANx->TXFQS & FDCAN_TXFQS_TFQF) == 0U) {
       CANPacket_t to_send;
@@ -162,7 +175,11 @@ static void can_rx(uint8_t can_number) {
   uint32_t ir_reg = FDCANx->IR;
 
   // Clear all new messages from Rx FIFO 0
+#ifdef WRX_MADS_VALIDATION
+  FDCANx->IR = FDCAN_IR_RF0N;
+#else
   FDCANx->IR |= FDCAN_IR_RF0N;
+#endif
   while ((FDCANx->RXF0S & FDCAN_RXF0S_F0FL) != 0U) {
     can_health[can_number].total_rx_cnt += 1U;
     // get the index of the next RX FIFO element (0 to FDCAN_RX_FIFO_0_EL_CNT - 1)

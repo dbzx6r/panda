@@ -3,7 +3,6 @@
 // WRX H7 validation target only. Dedicated M_CAN buffers are cancellable.
 // Buffer 0 is reserved for EyeSight and buffer 1 for the periodic sender.
 // The ordinary FIFO and its software ring never hold a WRX steering frame.
-#define WRX_FACTORY_TX 1U
 #define WRX_HOST_TX 2U
 #define WRX_CAMERA_PERIOD_US 20000U
 #define WRX_SOURCE_LIMIT_US 100000U
@@ -20,6 +19,9 @@ typedef struct {
   bool seen;
   bool host_slot;
   bool factory_active;
+  bool factory_waiting;
+  uint8_t factory_src;
+  CANPacket_t factory_frame;
   bool host_active;
   bool host_acc;
   uint8_t counter;
@@ -105,12 +107,34 @@ static void wrx_observe_tx(WrxTxMonitor *mon, bool retire) {
   stats->pending = 0U;
 }
 
+// Losing a waiting frame keeps the host blocked through the next fresh
+// EyeSight release. Count a loss only if the frame actually expires or
+// is displaced, never just because cancellation takes time.
+static void wrx_discard_waiting(void) {
+  if (wrx_tx.factory_waiting) {
+    wrx_tx.factory_waiting = false;
+    tx_buffer_overflow += 1U;
+  }
+}
+
 static void wrx_before_can_reset(uint8_t num) {
   ENTER_CRITICAL();
+  if (wrx_tx.seen && ((num == CAN_NUM_FROM_BUS_NUM(2U)) || (num == CAN_NUM_FROM_BUS_NUM(SUBARU_MAIN_BUS)))) {
+    wrx_tx.host_slot = false;
+    wrx_tx.read_valid = false;
+    wrx_discard_waiting();
+  }
   if (wrx_host_monitor.can_num == num) {
     wrx_observe_tx(&wrx_host_monitor, true);
   }
   if (wrx_factory_monitor.can_num == num) {
+    // A reset can erase a submitted release. Require a fresh release if
+    // transmission was unconfirmed in the current camera session.
+    FDCAN_GlobalTypeDef *can = CANIF_FROM_CAN_NUM(num);
+    if (wrx_tx.seen && (wrx_factory_monitor.stats.pending != 0U) &&
+        (((can->TXBRP & WRX_FACTORY_TX) != 0U) || ((can->TXBTO & WRX_FACTORY_TX) == 0U))) {
+      wrx_tx.factory_active = true;
+    }
     wrx_observe_tx(&wrx_factory_monitor, true);
   }
   EXIT_CRITICAL();
@@ -165,6 +189,8 @@ static void wrx_cancel_factory(void) {
   }
 }
 
+static void wrx_service_factory(void);
+
 // Called with interrupts masked and safety MPU open. Do not re-run the
 // stateful angle/rate checks on an already admitted packet.
 static void wrx_check_pending(void) {
@@ -196,6 +222,7 @@ static void wrx_check_pending(void) {
   }
   wrx_observe_tx(&wrx_host_monitor, false);
   wrx_observe_tx(&wrx_factory_monitor, false);
+  wrx_service_factory();
 }
 
 // Use TIM2 output compare so silence on both CAN and SPI cannot leave
@@ -219,8 +246,11 @@ static bool wrx_submit(const CANPacket_t *msg, bool factory) {
   WrxTxMonitor *mon = factory ? &wrx_factory_monitor : &wrx_host_monitor;
   wrx_observe_tx(mon, true);
   // Check after staging the bytes, before committing the buffer to CAN.
-  if (!factory && (safety_get_ts_elapsed(microsecond_timer_get(), wrx_tx.camera_ts) >= wrx_tx.host_limit_us)) {
-    wrx_require_inactive();
+  const uint32_t limit = factory ? WRX_CAMERA_PERIOD_US : wrx_tx.host_limit_us;
+  if (safety_get_ts_elapsed(microsecond_timer_get(), wrx_tx.camera_ts) >= limit) {
+    if (!factory) {
+      wrx_require_inactive();
+    }
     return false;
   }
   mon->can_num = num;
@@ -240,27 +270,57 @@ static bool wrx_submit(const CANPacket_t *msg, bool factory) {
   return true;
 }
 
+static bool wrx_factory_allowed(void) {
+  return safety.m_mads_state.system_enabled && !safety.relay_malfunction && !safety_b.state.relay_malfunction &&
+         !safety_setup.current_safety_config.disable_forwarding && !safety_redundancy_fault;
+}
+
+// Only the current camera interval can own a waiting packet. Called under
+// the same critical section from RX, the TX completion IRQ or a pending check.
+static void wrx_service_factory(void) {
+  if (wrx_tx.factory_waiting) {
+    if (!wrx_factory_allowed() || (wrx_tx.factory_src != CAN_NUM_FROM_BUS_NUM(2U)) ||
+        !can_check_checksum(&wrx_tx.factory_frame) || !wrx_angle_format(&wrx_tx.factory_frame) ||
+        (safety_get_ts_elapsed(microsecond_timer_get(), wrx_tx.camera_ts) >= WRX_CAMERA_PERIOD_US)) {
+      wrx_discard_waiting();
+    } else if ((wrx_main_can()->TXBRP & WRX_FACTORY_TX) == 0U) {
+      if (wrx_submit(&wrx_tx.factory_frame, true)) {
+        wrx_tx.factory_waiting = false;
+        wrx_tx.factory_active = GET_BIT(&wrx_tx.factory_frame, 12U);
+        can_health[wrx_tx.factory_src].total_fwd_cnt += 1U;
+      } else {
+        wrx_discard_waiting();
+      }
+    }
+  }
+}
+
 // Process the actual camera payload in the RX interrupt. The generic
 // address-only forwarding hook continues to block 0x124.
 static void wrx_camera_rx(const CANPacket_t *msg, bool valid, uint8_t num) {
   wrx_cancel_host();
   wrx_tx.host_slot = false;
   if (!valid) {
+    wrx_discard_waiting();
     current_copy = &safety_b;
     wrx_revoke();
     current_copy = &safety_a;
     wrx_revoke();
     return;
   }
-  if (safety.relay_malfunction || safety_b.state.relay_malfunction ||
-      safety_setup.current_safety_config.disable_forwarding || safety_redundancy_fault) {
+  if (!wrx_factory_allowed()) {
+    wrx_discard_waiting();
     return;
   }
   const uint8_t counter = subaru_get_counter(msg);
   if (wrx_tx.seen && (counter == wrx_tx.counter) && (safety_get_ts_elapsed(safety_ts, wrx_tx.camera_ts) < 150000U)) {
+    if (wrx_tx.factory_waiting && (memcmp(msg->data, wrx_tx.factory_frame.data, 8U) != 0)) {
+      wrx_discard_waiting();
+    }
     return;
   }
   // The prior camera interval is over even if the timer IRQ is late.
+  wrx_discard_waiting();
   wrx_cancel_factory();
   wrx_tx.seen = true;
   wrx_tx.counter = counter;
@@ -269,15 +329,11 @@ static void wrx_camera_rx(const CANPacket_t *msg, bool valid, uint8_t num) {
   const bool forward = request || wrx_tx.factory_active;  // include the factory withdrawal
   if (forward) {
     MICROSECOND_TIMER->CCR1 = wrx_tx.camera_ts + WRX_CAMERA_PERIOD_US;
-    if ((wrx_main_can()->TXBRP & WRX_FACTORY_TX) == 0U) {
-      wrx_tx.factory_active = request;
-      (void)wrx_submit(msg, true);
-      can_health[num].total_fwd_cnt += 1U;
-    } else {
-      // Do not overwrite a pending frame or replay missed requests later.
-      wrx_tx.factory_active = true;
-      tx_buffer_overflow += 1U;
-    }
+    wrx_tx.factory_active = true;
+    wrx_tx.factory_src = num;
+    wrx_tx.factory_frame = *msg;
+    wrx_tx.factory_waiting = true;
+    wrx_service_factory();
   } else {
     wrx_tx.host_slot = true;
   }
