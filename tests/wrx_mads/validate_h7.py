@@ -689,6 +689,11 @@ def factory_waiting(flipped, case):
   factory_irq(m, flags)
   factory_irq(m, flags)
   assert m.order == expected, (case, m.order)
+  if case == "remap":
+    # The old controller's IRQ no longer owns main. The next pending
+    # check must discard the old payload before it can use the new bus.
+    p.send_heartbeat(False, True)
+    assert m.order == expected
   assert m.u32(m.sym["tx_buffer_overflow"]) == int(case in ("invalid", "expired", "remap", "superseded", "conflict"))
   assert not any(tx_stats(p, 2))
   if case == "reset":
