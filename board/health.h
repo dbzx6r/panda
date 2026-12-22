@@ -10,6 +10,7 @@
 #define HEALTH_FLAG_NMI_RESET                (1U << 7)
 #define HEALTH_FLAG_HARDFAULT_RESET          ((uint16_t)1U << 8)
 #define HEALTH_FLAG_HEARTBEAT_DISABLED       ((uint16_t)1U << 9)
+#define HEALTH_FLAG_CONTROLS_ALLOWED_MADS    ((uint16_t)1U << 10)
 
 struct __attribute__((packed)) health_t {
   uint32_t uptime_pkt;

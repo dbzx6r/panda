@@ -215,6 +215,7 @@ static void tick_handler(void) {
           // clear heartbeat engaged state
           mpu_safety_open();
           safety_heartbeat(false);
+          safety_heartbeat_mads(false);
           mpu_safety_close();
 
           if (safety_setup.current_safety_mode != SAFETY_SILENT) {
