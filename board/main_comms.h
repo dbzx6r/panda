@@ -259,6 +259,9 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
       if (!is_car_safety_mode(safety_setup.current_safety_mode)) {
         mpu_safety_open();
         safety_alternative_experience(req->param1);
+#ifdef WRX_MADS_VALIDATION
+        wrx_alt_pending = true;
+#endif
         mpu_safety_close();
       }
       break;
@@ -390,6 +393,9 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
         mpu_safety_open();
         safety_heartbeat(req->param1 == 1U);
         safety_heartbeat_mads(req->param2 == 1U);
+#ifdef WRX_MADS_VALIDATION
+        wrx_check_pending();
+#endif
         mpu_safety_close();
         break;
       }

@@ -11,6 +11,10 @@
 #include "board/provision.h"
 
 #include "opendbc/safety/safety.h"
+#ifdef WRX_MADS_VALIDATION
+#include "opendbc/safety/modes/subaru_wrx_setup.h"
+static bool wrx_alt_pending = false;
+#endif
 
 #include "board/health.h"
 
@@ -24,6 +28,10 @@
 #include "board/main_comms.h"
 #include "board/drivers/self_test.h"
 
+static bool steering_engaged(void) {
+  return safety.heartbeat_engaged || (safety.m_mads_state.system_enabled && safety.heartbeat_engaged_mads);
+}
+
 // ****************************** safety mode ******************************
 
 // this is the only way to leave silent mode
@@ -33,7 +41,35 @@ void set_safety_mode(uint16_t mode, uint16_t param) {
     mode_copy = SAFETY_SILENT;
   }
   mpu_safety_open();
+#ifdef WRX_MADS_VALIDATION
+  if (safety.m_mads_state.system_enabled) {
+    wrx_cancel_host();
+    wrx_cancel_factory();
+  }
+  wrx_tx = (WrxTx){0};
+#endif
   int err = set_safety_hooks(mode_copy, param);
+  // An ordinary angle WRX (param 9) must never opt in via a saved setting.
+  const bool wrx_profile = (mode_copy == SAFETY_SUBARU) && ((param & 0x300U) != 0U);
+#ifdef WRX_MADS_VALIDATION
+  const int alt = safety_setup.alternative_experience;
+  const bool requested = (alt & (ALT_EXP_ENABLE_MADS | ALT_EXP_MADS_PAUSE_LATERAL_ON_BRAKE |
+                                 ALT_EXP_MADS_DISENGAGE_LATERAL_ON_BRAKE)) != 0;
+  if (wrx_profile || ((mode_copy == SAFETY_SUBARU) && requested)) {
+    if ((err != 0) || !wrx_alt_pending || (hw_type != HW_TYPE_CUATRO) || !wrx_mads_configure(alt)) {
+      err = -1;
+    }
+  }
+  // Consume 0xdf once, including on harness reinit or failed selection.
+  wrx_alt_pending = false;
+  if (requested && (!wrx_profile || (err != 0))) {
+    safety_alternative_experience(0);
+  }
+#else
+  if (wrx_profile) {
+    err = -1;
+  }
+#endif
   if (err == -1) {
     print("Error: safety set mode failed. Falling back to SILENT\n");
     mode_copy = SAFETY_SILENT;
@@ -123,9 +159,14 @@ static void tick_handler(void) {
     static bool relay_malfunction_prev = false;
 
     heartbeat_tick_counter += 1U;
+#ifdef WRX_MADS_VALIDATION
+    mpu_safety_open();
+    wrx_check_pending();
+    mpu_safety_close();
+#endif
 
     // start the siren early on power loss while engaged
-    if (safety.heartbeat_engaged && (heartbeat_tick_counter > 2U) && (current_board->read_voltage_mV() < 6000U)) {
+    if (steering_engaged() && (heartbeat_tick_counter > 2U) && (current_board->read_voltage_mV() < 6000U)) {
       siren_countdown = 3U;
     }
 
@@ -203,7 +244,7 @@ static void tick_handler(void) {
           puth(heartbeat_counter);
           print(" seconds. Safety is set to SILENT mode.\n");
 
-          if (safety.heartbeat_engaged) {
+          if (steering_engaged()) {
             siren_countdown = 3U;
           }
 
@@ -309,6 +350,11 @@ int main(void) {
   enable_fpu();
 
   microsecond_timer_init();
+#ifdef WRX_MADS_VALIDATION
+  REGISTER_INTERRUPT(TIM2_IRQn, wrx_deadline, 100U, FAULT_INTERRUPT_RATE_TICK)
+  register_set(&MICROSECOND_TIMER->DIER, TIM_DIER_CC1IE, 0x5F5FU);
+  timer_irq_enable(MICROSECOND_TIMER, TIM2_IRQn);
+#endif
 
   current_board->set_siren(false);
   if (current_board->has_fan) {

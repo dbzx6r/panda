@@ -64,7 +64,7 @@ def to_c_uint32(x):
   return "{" + 'U,'.join(map(str, nums)) + "U}"
 
 
-def build_project(project_name, project, main, extra_flags):
+def build_project(project_name, project, main, extra_flags, *, elf_only=False):
   project_dir = Dir(f'./board/obj/{project_name}/')
 
   flags = project["FLAGS"] + extra_flags + common_flags + [
@@ -105,16 +105,17 @@ def build_project(project_name, project, main, extra_flags):
 
   startup = env.Object(project["STARTUP_FILE"])
 
-  # Build bootstub
-  bs_env = env.Clone()
-  bs_env.Append(CFLAGS="-DBOOTSTUB", ASFLAGS="-DBOOTSTUB", LINKFLAGS="-DBOOTSTUB")
-  bs_elf = bs_env.Program(f"{project_dir}/bootstub.elf", [
-    startup,
-    "./board/crypto/rsa.c",
-    "./board/crypto/sha.c",
-    "./board/bootstub.c",
-  ])
-  bs_env.Objcopy(f"./board/obj/bootstub.{project_name}.bin", bs_elf)
+  if not elf_only:
+    # Build bootstub
+    bs_env = env.Clone()
+    bs_env.Append(CFLAGS="-DBOOTSTUB", ASFLAGS="-DBOOTSTUB", LINKFLAGS="-DBOOTSTUB")
+    bs_elf = bs_env.Program(f"{project_dir}/bootstub.elf", [
+      startup,
+      "./board/crypto/rsa.c",
+      "./board/crypto/sha.c",
+      "./board/bootstub.c",
+    ])
+    bs_env.Objcopy(f"./board/obj/bootstub.{project_name}.bin", bs_elf)
 
   # Build + sign main (aka app)
   main_elf = env.Program(f"{project_dir}/main.elf", [
@@ -122,6 +123,8 @@ def build_project(project_name, project, main, extra_flags):
     env.Object("./board/stm32h7/self_test.s"),
     main
   ], LINKFLAGS=[f"-Wl,--section-start,.isr_vector={project['APP_START_ADDRESS']}"] + flags)
+  if elf_only:
+    return
   main_bin = env.Objcopy(f"{project_dir}/main.bin", main_elf)
   sign_py = File(f"./board/crypto/sign.py").srcnode().relpath
   env.Command(f"./board/obj/{project_name}.bin.signed", main_bin, f"SETLEN=1 {sign_py} $SOURCE $TARGET {cert_fn}")
@@ -163,6 +166,12 @@ common_flags += [f"-DHEALTH_PACKET_VERSION=0x{hh:08X}U", f"-DCAN_PACKET_VERSION_
 
 # panda fw
 build_project("panda_h7", base_project_h7, "./board/main.c", [])
+
+# Explicit emulator target. No bootstub, binary conversion or signing rule.
+if "board/obj/wrx_mads_h7/main.elf" in COMMAND_LINE_TARGETS:
+  if os.getenv("RELEASE"):
+    raise ValueError("WRX validation is unavailable in release builds")
+  build_project("wrx_mads_h7", base_project_h7, "./board/main.c", ["-DWRX_MADS_VALIDATION"], elf_only=True)
 
 # body fw
 build_project("body_h7", base_project_h7, "./board/body/main.c", ["-DPANDA_BODY"])

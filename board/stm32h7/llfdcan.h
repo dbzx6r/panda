@@ -201,10 +201,13 @@ bool llcan_init(FDCAN_GlobalTypeDef *FDCANx) {
 
     // TX FIFO (mode set earlier)
     FDCANx->TXBC |= (FDCAN_TX_FIFO_OFFSET + (can_number * FDCAN_OFFSET_W)) << FDCAN_TXBC_TBSA_Pos;
+#ifdef WRX_MADS_VALIDATION
+    FDCANx->TXBC |= FDCAN_TX_DEDICATED_CNT << FDCAN_TXBC_NDTB_Pos;
+#endif
     FDCANx->TXBC |= FDCAN_TX_FIFO_EL_CNT << FDCAN_TXBC_TFQS_Pos;
 
     // Flush allocated RAM
-    uint32_t EndAddress = TxFIFOSA + (FDCAN_TX_FIFO_EL_CNT * FDCAN_TX_FIFO_EL_SIZE);
+    uint32_t EndAddress = TxFIFOSA + ((FDCAN_TX_DEDICATED_CNT + FDCAN_TX_FIFO_EL_CNT) * FDCAN_TX_FIFO_EL_SIZE);
     for (uint32_t RAMcounter = RxFIFO0SA; RAMcounter < EndAddress; RAMcounter += 4U) {
         *(uint32_t *)(RAMcounter) = 0x00000000;
     }

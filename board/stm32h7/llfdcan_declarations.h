@@ -21,7 +21,13 @@
 // FDCAN_RX_FIFO_0_EL_CNT + FDCAN_TX_FIFO_EL_CNT can't exceed 47 elements (47 * 72 bytes = 3,384 bytes) per FDCAN module
 
 // RX FIFO 0
-#define FDCAN_RX_FIFO_0_EL_CNT 46UL
+#ifdef WRX_MADS_VALIDATION
+// Reserve one dedicated buffer per steering source in the same 47 elements.
+#define FDCAN_TX_DEDICATED_CNT 2UL
+#else
+#define FDCAN_TX_DEDICATED_CNT 0UL
+#endif
+#define FDCAN_RX_FIFO_0_EL_CNT (46UL - FDCAN_TX_DEDICATED_CNT)
 #define FDCAN_RX_FIFO_0_HEAD_SIZE 8UL // bytes
 #define FDCAN_RX_FIFO_0_DATA_SIZE 64UL // bytes
 #define FDCAN_RX_FIFO_0_EL_SIZE (FDCAN_RX_FIFO_0_HEAD_SIZE + FDCAN_RX_FIFO_0_DATA_SIZE)

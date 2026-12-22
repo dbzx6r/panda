@@ -159,8 +159,20 @@ bool can_check_checksum(CANPacket_t *packet) {
   return (calculate_checksum((uint8_t *) packet, CANPACKET_HEAD_SIZE + GET_LEN(packet)) == 0U);
 }
 
+#ifdef WRX_MADS_VALIDATION
+#include "board/drivers/wrx_can.h"
+#endif
+
 void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
   bool tx_allowed = skip_tx_hook;
+#ifdef WRX_MADS_VALIDATION
+  if (safety.m_mads_state.system_enabled && (to_push->addr == MSG_SUBARU_ES_LKAS_ANGLE) && (bus_number == SUBARU_MAIN_BUS)) {
+    if (!skip_tx_hook && wrx_host_send(to_push)) {
+      return;
+    }
+    tx_allowed = false;
+  } else
+#endif
   if (!tx_allowed) {
     mpu_safety_open();
     tx_allowed = safety_tx_hook(to_push) != 0;

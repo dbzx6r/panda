@@ -199,7 +199,19 @@ static void can_rx(uint8_t can_number) {
     // forwarding
     mpu_safety_open();
     int bus_fwd_num = safety_fwd_hook(bus_number, to_push.addr);
-    safety_rx_invalid += safety_rx_hook(&to_push) ? 0U : 1U;
+    bool rx_valid = safety_rx_hook(&to_push);
+#ifdef WRX_MADS_VALIDATION
+    if (safety.m_mads_state.system_enabled) {
+      if ((bus_number == 2U) && (to_push.addr == MSG_SUBARU_ES_LKAS_ANGLE)) {
+        const bool remote = (fifo->header[0] & (1UL << 29U)) != 0U;
+        rx_valid = rx_valid && !remote && wrx_angle_format(&to_push);
+        wrx_camera_rx(&to_push, rx_valid, can_number);
+      } else {
+        wrx_check_pending();
+      }
+    }
+#endif
+    safety_rx_invalid += rx_valid ? 0U : 1U;
     mpu_safety_close();
     if (bus_fwd_num >= 0) {
       CANPacket_t to_send;
