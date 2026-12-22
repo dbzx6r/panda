@@ -89,6 +89,21 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
       resp[3] = ((time & 0xFF000000U) >> 24U);
       resp_len = 4U;
       break;
+#ifdef WRX_MADS_VALIDATION
+    // 0xa9: non-destructive WRX transmit results for one dedicated buffer.
+    case 0xa9:
+      COMPILE_TIME_ASSERT(sizeof(WrxTxStats) <= USBPACKET_MAX_SIZE);
+      if (((req->param1 == WRX_FACTORY_TX) || (req->param1 == WRX_HOST_TX)) &&
+          (req->param2 == 0U) && (req->length == sizeof(WrxTxStats))) {
+        WrxTxMonitor *mon = (req->param1 == WRX_FACTORY_TX) ? &wrx_factory_monitor : &wrx_host_monitor;
+        ENTER_CRITICAL();
+        wrx_observe_tx(mon, false);
+        resp_len = sizeof(mon->stats);
+        (void)memcpy(resp, (uint8_t *)&mon->stats, resp_len);
+        EXIT_CRITICAL();
+      }
+      break;
+#endif
     // **** 0xb0: set IR power
     case 0xb0:
       current_board->set_ir_power(req->param1);

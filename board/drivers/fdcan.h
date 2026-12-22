@@ -29,6 +29,9 @@ void can_clear_send(FDCAN_GlobalTypeDef *FDCANx, uint8_t can_number) {
   if (get_ts_elapsed(time, last_reset) > 100000U) {  // 10 Hz
     can_health[can_number].can_core_reset_cnt += 1U;
     can_health[can_number].total_tx_lost_cnt += (FDCAN_TX_FIFO_EL_CNT - (FDCANx->TXFQS & FDCAN_TXFQS_TFFL)); // TX FIFO msgs will be lost after reset
+#ifdef WRX_MADS_VALIDATION
+    wrx_before_can_reset(can_number);
+#endif
     llcan_clear_send(FDCANx);
     last_reset = time;
   }
@@ -278,6 +281,9 @@ bool can_init(uint8_t can_number) {
 
   if (can_number != 0xffU) {
     FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
+#ifdef WRX_MADS_VALIDATION
+    wrx_before_can_reset(can_number);
+#endif
     ret &= can_set_speed(can_number);
     ret &= llcan_init(FDCANx);
     // in case there are queued up messages

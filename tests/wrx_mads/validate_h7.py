@@ -10,6 +10,7 @@ import io
 import struct
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 from elftools.elf.elffile import ELFFile
 from opendbc.can import CANPacker
@@ -239,7 +240,19 @@ class Emu(Machine):
       value |= 2 << 16
     super().write32(addr, value)
 
+  def finish_tx(self, mask, *, sent, cancelled):
+    base = CANS[self.destination]
+    assert self.u32(base + 0xCC) & mask
+    if sent:
+      self.write32(base + 0xD8, self.u32(base + 0xD8) | mask)
+    if cancelled:
+      self.write32(base + 0xDC, self.u32(base + 0xDC) | mask)
+    self.write32(base + 0xCC, self.u32(base + 0xCC) & ~mask)
+
   def mmio(self, cpu, access, addr, size, value, unused):
+    if addr - 0x18 in CANS and value & 2:  # Entering configuration clears transmission state.
+      for reg in (0xCC, 0xD8, 0xDC):
+        self.write32(addr - 0x18 + reg, 0)
     if self.configuring and addr - 0xD4 not in CANS:
       return super().mmio(cpu, access, addr, size, value, unused)
     for i, base in enumerate(CANS):
@@ -249,9 +262,13 @@ class Emu(Machine):
       if addr == base + 0xD4:
         assert i == self.destination and value in (1, 2) and self.u32(base + 0xCC) & value
         self.cancels += 1
-        if not self.late:
-          self.write32(base + 0xCC, self.u32(base + 0xCC) & ~value)
-          self.write32(base + 0xDC, value)
+        if self.finish_before_cancel:
+          # TX completed between reading TXBRP and applying the cancel.
+          # M_CAN sets TXBCF even if the buffer has just become idle.
+          self.finish_tx(value, sent=True, cancelled=False)
+          self.write32(base + 0xDC, self.u32(base + 0xDC) | value)
+        elif not self.late:
+          self.finish_tx(value, sent=False, cancelled=True)
         return
       if addr == base + 0xD0:
         if value == 4:
@@ -263,16 +280,19 @@ class Emu(Machine):
         assert data[0] == ((0x25 + sum(data[1:])) & 255)
         self.tx.append((0x124, data, 0))
         self.order.append((value, data))
-        if self.hold & value:
-          self.write32(base + 0xCC, self.u32(base + 0xCC) | value)
-        else:
-          self.write32(base + 0xD8, value)
+        # M_CAN resets only this buffer's completion flags on TXBAR.
+        for reg in (0xD8, 0xDC):
+          self.write32(base + reg, self.u32(base + reg) & ~value)
+        self.write32(base + 0xCC, self.u32(base + 0xCC) | value)
+        if not self.hold & value:
+          self.finish_tx(value, sent=True, cancelled=False)
         return
     return super().mmio(cpu, access, addr, size, value, unused)
 
   def __init__(self, flipped=False):
     self.hold = 0
     self.late = False
+    self.finish_before_cancel = False
     self.cancels = 0
     self.order = []
     super().__init__(flipped)
@@ -327,6 +347,30 @@ def host(m):
   p.can_rx_overflow_buffer = b""
   p.health_version, p.can_version = p.get_packets_versions()
   return p
+
+
+class TxStats(NamedTuple):
+  submitted: int
+  cancel_requests: int
+  sent: int
+  cancelled: int
+  sent_despite_cancel: int
+  sent_without_cancel_flag: int
+  unknown: int
+  pending: int
+  last_cancel_observation_us: int
+
+
+def tx_stats(p, mask):
+  # Read the validation firmware via SPI, without inspecting its C variables.
+  stats = TxStats(*struct.unpack("<9I", p._handle.controlRead(Panda.REQUEST_IN, 0xA9, mask, 0, 36)))
+  assert stats.pending in (0, 1)
+  assert (
+    stats.submitted
+    == (stats.sent + stats.cancelled + stats.sent_despite_cancel + stats.sent_without_cancel_flag + stats.unknown + stats.pending)
+    & 0xFFFFFFFF
+  )
+  return stats
 
 
 def configured(flipped=False, mode=1024, param=0x109):
@@ -434,6 +478,7 @@ def trial(flipped, event):
   m.write32(base + IR, TFE)
   m.call(f"FDCAN{m.destination + 1}_IT1_IRQ_Handler")
   assert sum(k == 2 for k, _ in m.order) == 1 and len([f for f in m.tx if f[0] == 0x124 and f[2] == 0]) == len(m.order)
+  assert tx_stats(p, 2) == TxStats(1, 1, 0, 1, 0, 0, 0, 0, 0)
   print("PASS", flipped, event)
 
 
@@ -463,6 +508,8 @@ def policy_selection():
   p.set_alternative_experience(1024)
   p.set_safety_mode(11, 0x109)
   assert p.health()["safety_mode"] == 0
+  for mask, index, size in ((3, 0, 36), (1, 1, 36), (2, 0, 32)):
+    assert not p._handle.controlRead(Panda.REQUEST_IN, 0xA9, mask, index, size)
   print("PASS selection")
 
 
@@ -488,6 +535,7 @@ def factory_priority(flipped):
   assert not m.inject((f[0], bytes([f[1][0] ^ 1]) + f[1][1:], 2))
   assert not m.inject(f, fd=True)
   assert not m.inject((f[0], f[1], 1))
+  assert tx_stats(p, 1) == TxStats(35, 0, 35, 0, 0, 0, 0, 0, 0)
   print("PASS factory priority and counter wrap", flipped)
 
 
@@ -512,8 +560,9 @@ def factory_blocked(flipped):
   m.expected_overflow = 1
   assert not m.inject(angle(pack, False, 2))
   assert m.u32(base + 0xCC) == 1
-  m.write32(base + 0xCC, 0)
-  m.write32(base + 0xDC, 1)
+  assert tx_stats(p, 1) == TxStats(1, 1, 0, 0, 0, 0, 0, 1, 0)
+  m.tick(10200)
+  m.finish_tx(1, sent=False, cancelled=True)
   m.hold = 0
   m.late = False
   p.can_send(*angle(hostpack, False))
@@ -525,6 +574,8 @@ def factory_blocked(flipped):
   assert m.order == [(1, request[1]), (1, release[1])]
   p.can_send(*angle(hostpack, False))
   assert len(m.order) == 2
+  result = tx_stats(p, 1)
+  assert result == TxStats(2, 1, 1, 1, 0, 0, 0, 0, 200), result
   print("PASS blocked factory release and timer wrap", flipped)
 
 
@@ -538,13 +589,100 @@ def cancel_race(flipped):
   cam = angle(pack, True, 2)
   assert m.inject(cam) == [(0x124, cam[1], 0)]
   assert m.cancels == 1 and m.u32(base + 0xCC) == 2
-  # Simulate transmission winning a cancellation race, both flags set.
-  m.write32(base + 0xD8, 2)
-  m.write32(base + 0xDC, 2)
-  m.write32(base + 0xCC, 0)
+  assert tx_stats(p, 2) == TxStats(1, 1, 0, 0, 0, 0, 0, 1, 0)
+  # The controller confirms both successful transmission and cancellation.
+  m.tick(360232)
+  m.finish_tx(2, sent=True, cancelled=True)
+  assert tx_stats(p, 1) == TxStats(1, 0, 1, 0, 0, 0, 0, 0, 0)
+  result = tx_stats(p, 2)
+  assert result == TxStats(1, 1, 0, 0, 1, 0, 0, 0, 232)
+  assert tx_stats(p, 2) == result
   assert len(m.order) == 2 and (m.order[0][1][1] + 1) & 15 == cam[1][1] & 15
   assert not p.health()["controls_allowed_mads"]
   print("PASS late cancellation modeled, previous TX can escape", flipped)
+
+
+def completed_before_cancel(flipped):
+  m, p, pack = armed(flipped)
+  m.hold = 2
+  m.finish_before_cancel = True
+  p.can_send(*angle(CANPacker("subaru_global_2017_generated").make_can_msg))
+  m.inject(pack("Steering_Torque", 0, {"Steer_Torque_Sensor": 81}))
+  assert tx_stats(p, 2) == TxStats(1, 1, 0, 0, 1, 0, 0, 0, 0)
+  print("PASS transmit just before cancellation", flipped)
+
+
+def overlapping_cancels(flipped):
+  m, p, pack = armed(flipped)
+  m.hold = 3
+  m.late = True
+  p.can_send(*angle(CANPacker("subaru_global_2017_generated").make_can_msg))
+  m.tick(361000)
+  m.inject(angle(pack, True, 2))
+  m.tick(381000)
+  m.call("wrx_deadline")
+  for mask in (1, 2):
+    assert tx_stats(p, mask) == TxStats(1, 1, 0, 0, 0, 0, 0, 1, 0)
+  # Host won before cancellation was acknowledged. EyeSight was already on the wire.
+  m.finish_tx(2, sent=True, cancelled=False)
+  m.finish_tx(1, sent=True, cancelled=True)
+  m.tick(381150)
+  assert tx_stats(p, 1) == TxStats(1, 1, 0, 0, 1, 0, 0, 0, 150)
+  assert tx_stats(p, 2) == TxStats(1, 1, 0, 0, 0, 1, 0, 0, 20150)
+  print("PASS independent results and repeated cancellation", flipped)
+
+
+def lost_status(flipped):
+  m, p = configured(flipped)
+  pack = CANPacker("subaru_global_2017_generated").make_can_msg
+  m.hold = 1
+  m.late = True
+  m.inject(angle(pack, True, 2))
+  m.finish_tx(1, sent=False, cancelled=False)
+  assert tx_stats(p, 1).pending == 1
+  # Neither bit survived. Do not count successful delivery or withdrawal.
+  m.inject(angle(pack, True, 2))
+  assert tx_stats(p, 1) == TxStats(2, 0, 0, 0, 0, 0, 1, 1, 0)
+  p.set_safety_mode(0)
+  assert tx_stats(p, 1) == TxStats(2, 1, 0, 0, 0, 0, 2, 0, 0)
+  print("PASS unknown on reuse and unresolved reset", flipped)
+
+
+def can_reset(flipped):
+  m, p, _ = armed(flipped)
+  m.hold = 2
+  p.can_send(*angle(CANPacker("subaru_global_2017_generated").make_can_msg))
+  m.configuring = True
+  m.call("can_clear_send", CANS[1], 1)
+  # A reset of another controller and a rate-limited reset do not retire this TX.
+  m.call("can_clear_send", CANS[m.destination], m.destination)
+  m.configuring = False
+  assert tx_stats(p, 2) == TxStats(1, 0, 0, 0, 0, 0, 0, 1, 0)
+  m.tick(470000)
+  m.configuring = True
+  m.call("can_clear_send", CANS[m.destination], m.destination)
+  m.configuring = False
+  assert tx_stats(p, 2) == TxStats(1, 0, 0, 0, 0, 0, 1, 0, 0)
+  print("PASS controller reset and rate limit", flipped)
+
+
+def remap(flipped):
+  m, p = configured(flipped)
+  m.hold = 1
+  m.late = True
+  pack = CANPacker("subaru_global_2017_generated").make_can_msg
+  m.tick(0xFFFFFFFF - 20049)
+  m.inject(angle(pack, True, 2))
+  m.tick(0xFFFFFFFF - 49)
+  m.call("wrx_deadline")
+  m.finish_tx(1, sent=False, cancelled=True)
+  m.call("can_set_orientation", int(not flipped))
+  m.tick(70)
+  p.set_safety_mode(0)
+  # CAN reinitialization has discarded both controller status registers.
+  assert m.u32(CANS[m.destination] + 0xDC) == 0
+  assert tx_stats(p, 1) == TxStats(1, 1, 0, 1, 0, 0, 0, 0, 120)
+  print("PASS original controller across remap and time wrap", flipped)
 
 
 if __name__ == "__main__":
@@ -553,5 +691,10 @@ if __name__ == "__main__":
     factory_priority(orientation)
     factory_blocked(orientation)
     cancel_race(orientation)
+    completed_before_cancel(orientation)
+    overlapping_cancels(orientation)
+    lost_status(orientation)
+    can_reset(orientation)
+    remap(orientation)
     for event in ("camera", "override", "heartbeat", "main_off", "inactive", "expired", "silent", "acc_off", "reset"):
       trial(orientation, event)

@@ -19,6 +19,88 @@ typedef struct {
 
 static WrxTx wrx_tx;
 
+// Diagnostic state survives safety mode changes. Only the H7 validation
+// target exposes these counters. They do not participate in authorization.
+typedef struct {
+  uint32_t submitted;
+  uint32_t cancel_requests;
+  uint32_t sent;
+  uint32_t cancelled;
+  uint32_t sent_despite_cancel;
+  uint32_t sent_without_cancel_flag;
+  uint32_t unknown;
+  uint32_t pending;
+  uint32_t last_cancel_observation_us;
+} WrxTxStats;
+
+typedef struct {
+  WrxTxStats stats;
+  uint32_t mask;
+  uint8_t can_num;
+  bool cancel_requested;
+  uint32_t cancel_ts;
+} WrxTxMonitor;
+
+static WrxTxMonitor wrx_host_monitor = {.mask = WRX_HOST_TX};
+static WrxTxMonitor wrx_factory_monitor = {.mask = WRX_FACTORY_TX};
+
+// Call with interrupts masked. Each TXBAR write clears both result bits for
+// that buffer. Read them before reuse or reset, on the original controller
+// even if the harness mapping has changed. Never infer success from TXBCR.
+static void wrx_observe_tx(WrxTxMonitor *mon, bool retire) {
+  WrxTxStats *stats = &mon->stats;
+  if (stats->pending == 0U) {
+    return;
+  }
+  FDCAN_GlobalTypeDef *can = CANIF_FROM_CAN_NUM(mon->can_num);
+  bool busy = (can->TXBRP & mon->mask) != 0U;
+  bool sent = !busy && ((can->TXBTO & mon->mask) != 0U);
+  bool cancelled = !busy && ((can->TXBCF & mon->mask) != 0U);
+  if (sent && cancelled) {
+    // M_CAN also acknowledges cancellation of a just-finished buffer.
+    // Both flags prove transmission, not which event happened first.
+    stats->sent_despite_cancel++;
+  } else if (cancelled) {
+    stats->cancelled++;
+  } else if (sent) {
+    // TX may already have won before the controller saw the cancel write.
+    if (mon->cancel_requested) {
+      stats->sent_without_cancel_flag++;
+    } else {
+      stats->sent++;
+    }
+  } else if (retire) {
+    stats->unknown++;
+  } else {
+    return;  // Still pending or neither result is visible yet.
+  }
+  if (mon->cancel_requested && (sent || cancelled)) {
+    // Includes polling latency. This is not a timestamp from the wire.
+    stats->last_cancel_observation_us = get_ts_elapsed(microsecond_timer_get(), mon->cancel_ts);
+  }
+  stats->pending = 0U;
+}
+
+static void wrx_before_can_reset(uint8_t num) {
+  ENTER_CRITICAL();
+  if (wrx_host_monitor.can_num == num) {
+    wrx_observe_tx(&wrx_host_monitor, true);
+  }
+  if (wrx_factory_monitor.can_num == num) {
+    wrx_observe_tx(&wrx_factory_monitor, true);
+  }
+  EXIT_CRITICAL();
+}
+
+static void wrx_record_cancel(FDCAN_GlobalTypeDef *can, WrxTxMonitor *mon, uint32_t now) {
+  if ((mon->stats.pending != 0U) && (CANIF_FROM_CAN_NUM(mon->can_num) == can) && !mon->cancel_requested) {
+    mon->cancel_requested = true;
+    mon->cancel_ts = now;
+    mon->stats.cancel_requests++;
+  }
+  wrx_observe_tx(mon, false);
+}
+
 static FDCAN_GlobalTypeDef *wrx_main_can(void) {
   return CANIF_FROM_CAN_NUM(CAN_NUM_FROM_BUS_NUM(SUBARU_MAIN_BUS));
 }
@@ -41,15 +123,19 @@ static void wrx_cancel_host(void) {
   FDCAN_GlobalTypeDef *can = wrx_main_can();
   if ((can->TXBRP & WRX_HOST_TX) != 0U) {
     // TXBCR is a request. An already-started frame may still complete.
+    uint32_t now = microsecond_timer_get();
     can->TXBCR = WRX_HOST_TX;
     wrx_require_inactive();
+    wrx_record_cancel(can, &wrx_host_monitor, now);
   }
 }
 
 static void wrx_cancel_factory(void) {
   FDCAN_GlobalTypeDef *can = wrx_main_can();
   if ((can->TXBRP & WRX_FACTORY_TX) != 0U) {
+    uint32_t now = microsecond_timer_get();
     can->TXBCR = WRX_FACTORY_TX;
+    wrx_record_cancel(can, &wrx_factory_monitor, now);
     // Keep EyeSight ownership until a fresh release can be submitted.
     wrx_tx.factory_active = true;
   }
@@ -73,6 +159,8 @@ static void wrx_check_pending(void) {
       }
     }
   }
+  wrx_observe_tx(&wrx_host_monitor, false);
+  wrx_observe_tx(&wrx_factory_monitor, false);
 }
 
 // Use TIM2 output compare so silence on both CAN and SPI cannot leave
@@ -93,6 +181,12 @@ static void wrx_submit(const CANPacket_t *msg, bool factory) {
   tx->header[1] = 8U << 16U;
   BYTE_ARRAY_TO_WORD(tx->data_word[0], &msg->data[0]);
   BYTE_ARRAY_TO_WORD(tx->data_word[1], &msg->data[4]);
+  WrxTxMonitor *mon = factory ? &wrx_factory_monitor : &wrx_host_monitor;
+  wrx_observe_tx(mon, true);
+  mon->can_num = num;
+  mon->cancel_requested = false;
+  mon->stats.submitted++;
+  mon->stats.pending = 1U;
   __DMB();
   can->TXBAR = factory ? WRX_FACTORY_TX : WRX_HOST_TX;
   can_health[num].total_tx_cnt += 1U;
