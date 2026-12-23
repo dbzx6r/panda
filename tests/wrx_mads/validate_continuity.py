@@ -4,7 +4,7 @@ Run with python tests/wrx_mads/validate_continuity.py <panda_h7/main.elf>.
 Inputs use raw WRX wheel codes, simulated CAN registers, and the SPI sender.
 The observed transmit results are simulated and do not measure physical response.
 """
-from validate_h7 import CANPacker, angle, armed, send_active, tx_stats
+from validate_h7 import CANPacker, angle, angle_packet, armed, send_active, tx_stats
 
 # First equal-wheel samples above 3 and 10 mph in 0.057 km/h units.
 HOLD, ENTRY = 85, 283
@@ -29,8 +29,8 @@ class Session:
     assert all(((int.from_bytes(msg[1], "little") >> offset) & 0x1FFF) == raw for offset in (12, 25, 38, 51))
     self.m.inject(msg)
 
-  def frame(self, raw, *, gear=1, clutch=False, neutral=False, brake=False, ambiguous=False, main=True, torque=0, acc=False, measured=0):
-    self.ts += 20_000
+  def frame(self, raw, *, gear=1, clutch=False, neutral=False, brake=False, ambiguous=False, main=True, torque=0, acc=False, measured=0, gap=20_000):
+    self.ts += gap
     self.m.tick(self.ts)
     self.p.send_heartbeat(acc, True)
     for name, bus, values in (
@@ -176,6 +176,129 @@ def shift_floor(flipped, during):
   print("PASS no mid-shift restart after speed drop", "during" if during else "before", "clutch-in", flipped)
 
 
+def active_shift(flipped, *, neutral=True):
+  s = Session(flipped)
+  for _ in range(2):
+    s.frame(SHIFT)
+    s.command(True)
+  s.frame(SHIFT, gear=0, clutch=True, neutral=neutral)
+  s.command(True)
+  return s
+
+
+def final_release(flipped, case):
+  s = active_shift(flipped, neutral=case != "no_neutral")
+  if case != "late_clear":
+    s.frame(SHIFT, gear=0, clutch=True)
+    s.command(True)
+  # Cruise_Status arrives before Throttle. Clearing neutral after the
+  # clutch release is too late to establish the final gear indication gap.
+  s.frame(SHIFT, gear=0)
+  expected = case == "confirmed"
+  s.command(expected)
+  if expected:
+    for _ in range(11):
+      s.frame(SHIFT, gear=0)
+      s.command(True)
+    s.frame(SHIFT, gear=2)
+    s.command(True)
+  assert s.granted() and not s.p.health()["controls_allowed"]
+  print("PASS shift release", flipped, case)
+
+
+def double_clutch(flipped, case):
+  s = active_shift(flipped)
+  s.frame(SHIFT, gear=0, neutral=True)
+  if case == "steer_in_neutral":
+    s.command(False)
+    print("PASS no steering in clutch-up neutral", flipped)
+    return
+  if case != "no_inactive":
+    if case == "cancel_inactive":
+      s.m.hold = 2
+    s.command(True, active=False)
+  if case in ("just_before", "timeout"):
+    for _ in range(7):
+      s.frame(SHIFT, gear=0, neutral=True)
+      s.command(True, active=False)
+  gap = {"just_before": 9_999, "timeout": 10_000}.get(case, 20_000)
+  s.frame(SHIFT, gear=0, clutch=True, neutral=True, gap=gap)
+  if case == "cancel_inactive":
+    assert tx_stats(s.p, 2).cancelled == 1
+    s.m.hold = 0
+  if case == "source_edge":
+    # The second press was 100 us ago. A fresh SPI read must not renew
+    # an angle generated before the press or at the same timestamp.
+    count = len(s.m.order)
+    for age in (101, 100, 99):
+      f = angle(s.host)
+      s.p._handle.bulkWrite(0x83, angle_packet(s.p, f, age_us=age))
+      replies = [e for e in s.p.can_recv() if e[0] == 0x124 and e[2] >= 128]
+      assert len(replies) == 1 and replies[0][2] == (128 if age < 100 else 192)
+      assert len(s.m.order) == count + (age < 100)
+  else:
+    s.command(case in ("just_before", "third_press", "final_release"))
+  if case == "third_press":
+    s.frame(SHIFT, gear=0, neutral=True)
+    s.command(True, active=False)
+    s.frame(SHIFT, gear=0, clutch=True, neutral=True)
+    s.command(False)
+  if case == "final_release":
+    s.frame(SHIFT, gear=0, clutch=True)
+    s.command(True)
+    s.frame(SHIFT, gear=0)
+    s.command(True)
+    s.frame(SHIFT, gear=2)
+    s.command(True)
+  assert s.granted() and not s.p.health()["controls_allowed"]
+  print("PASS double clutch", flipped, case)
+
+
+def pending_release(flipped, case):
+  s = active_shift(flipped)
+  started = s.ts
+  near_limit = case in ("original_deadline", "second_deadline")
+  if near_limit:
+    # Keep input and command ages below their freshness limits while
+    # approaching the original 3 s boundary without restarting its timer.
+    for _ in range(49):
+      s.frame(SHIFT, gear=0, clutch=True, neutral=True, gap=60_000)
+      s.command(True)
+  if case == "second_deadline":
+    s.frame(SHIFT, gear=0, neutral=True)
+    s.command(True, active=False)
+    s.frame(SHIFT, gear=0, clutch=True, neutral=True, gap=30_000)
+  else:
+    s.frame(SHIFT, gear=0, clutch=True)
+    s.command(True)
+    s.frame(SHIFT, gear=0, gap=30_000 if near_limit else 20_000)
+  if case == "release_deadline":
+    for _ in range(12):
+      s.command(True)
+      s.frame(SHIFT, gear=0)
+  s.m.hold = 2
+  s.command(True)
+  if case in ("brake", "override", "main_off"):
+    s.m.tick(s.ts + 450)
+    if case == "brake":
+      s.m.inject(s.pack("Brake_Status", 1, {"Brake": 1}))
+    elif case == "override":
+      s.m.inject(s.pack("Steering_Torque", 0, {"Steer_Torque_Sensor": 81}))
+    else:
+      s.m.inject(s.pack("WRX_Cruise_Status", 1, {"Cruise_On": False}))
+  else:
+    deadline = started + 3_000_000 if near_limit else started + 40_000 + 250_000
+    assert s.m.u32(0x40000034) == deadline
+    s.m.tick(deadline - 1)
+    s.m.call("wrx_deadline")
+    assert tx_stats(s.p, 2).pending == 1
+    s.m.tick(deadline)
+    s.m.call("wrx_deadline")
+  stats = tx_stats(s.p, 2)
+  assert not stats.pending and stats.cancelled == 1 and not stats.unknown
+  print("PASS pending shift withdrawal", flipped, case)
+
+
 def pending(flipped, case):
   s = Session(flipped)
   s.stop()
@@ -257,6 +380,12 @@ if __name__ == "__main__":
       shift(orientation, speed)
     for during_shift in (False, True):
       shift_floor(orientation, during_shift)
+    for scenario in ("confirmed", "no_neutral", "late_clear"):
+      final_release(orientation, scenario)
+    for scenario in ("steer_in_neutral", "no_inactive", "cancel_inactive", "just_before", "timeout", "source_edge", "third_press", "final_release"):
+      double_clutch(orientation, scenario)
+    for scenario in ("release_deadline", "original_deadline", "second_deadline", "brake", "override", "main_off"):
+      pending_release(orientation, scenario)
     for scenario in ("speed", "shift_speed", "shift_brake", "override", "camera", "factory"):
       pending(orientation, scenario)
     acc_owner(orientation)
