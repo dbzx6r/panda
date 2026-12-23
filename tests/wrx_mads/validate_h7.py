@@ -820,6 +820,76 @@ def lost_status(flipped):
   print("PASS unknown on reuse and unresolved reset", flipped)
 
 
+def host_reset(flip, active, result):
+  m, p, pack = armed(flip)
+  host = CANPacker("subaru_global_2017_generated").make_can_msg
+  d = m.destination
+  root = CANS[d]
+  m.hold = 2
+  if active:
+    send_active(p, angle(host))
+  else:
+    p.can_send(*angle(host, False))
+  assert tx_stats(p, 2).pending == 1
+  p.can_recv()
+  if result != "pending":
+    m.finish_tx(2, sent=result == "sent", cancelled=result == "cancelled")
+  writes = set()
+
+  def observe(cpu, access, addr, size, value, copy):
+    assert cpu.reg_read(UC_ARM_REG_PRIMASK) == 1
+    assert m.read(m.sym["mpu_safety_depth"], 1) == b"\x01"
+    writes.add(copy)
+
+  hooks = []
+  for name in ("safety_a", "safety_b"):
+    start = m.sym[name]
+    hooks.append(m.cpu.hook_add(UC_HOOK_MEM_WRITE, observe, name, begin=start, end=start + m.sizes[name] - 1))
+  m.configuring = True
+  m.call("can_clear_send", root, d)
+  m.configuring = False
+  for hook in hooks:
+    m.cpu.hook_del(hook)
+  expect_block = result != "sent"
+  assert writes == ({"safety_a", "safety_b"} if expect_block else set()), writes
+  assert m.read(m.sym["mpu_safety_depth"], 1) == b"\x00"
+  assert m.read(m.sym["global_critical_depth"], 1) == b"\x00"
+  assert all(m.u32(root + offset) == 0 for offset in (0xcc, 0xd8, 0xdc))
+  stats = tx_stats(p, 2)
+  assert not stats.pending and stats.submitted == 1
+  assert stats.sent == (result == "sent")
+  assert stats.unknown == (result in ("pending", "lost"))
+  assert stats.cancelled == (result == "cancelled")
+  assert p.health()["controls_allowed_mads"] and not p.health()["faults"]
+  m.hold = 0
+
+  def next_frame(i, enabled, expected):
+    m.tick(360000 + i * 20000)
+    m.inject(angle(pack, False, 2))
+    p.can_recv()
+    count = len(m.order)
+    if enabled:
+      send_active(p, angle(host))
+    else:
+      p.can_send(*angle(host, False))
+    echoes = [f for f in p.can_recv() if f[0] == 0x124 and f[2] >= 128]
+    assert len(echoes) == 1 and echoes[0][2] == (128 if expected else 192), (i, echoes)
+    assert len(m.order) == count + int(expected)
+    if expected:
+      slot, data = m.order[-1]
+      assert slot == 2 and bool(data[1] & 16) == enabled
+  next_frame(1, True, not expect_block)
+  if expect_block:
+    next_frame(2, True, False)
+    next_frame(3, False, True)
+    assert tx_stats(p, 2).sent == 1
+    next_frame(4, True, True)
+    assert tx_stats(p, 2).sent == 2
+  assert p.health()["controls_allowed_mads"] and not p.health()["faults"]
+  print("PASS host reset", "flip", int(flip), "initial", "active" if active else "inactive", result,
+        "next active", "refused until inactive" if expect_block else "accepted")
+
+
 def can_reset(flipped):
   m, p, _ = armed(flipped)
   m.hold = 2
@@ -873,6 +943,9 @@ if __name__ == "__main__":
     stopped_repeat(orientation, True, rollback=True)
     lost_status(orientation)
     can_reset(orientation)
+    for prior_active in (False, True):
+      for outcome in ("pending", "lost", "cancelled", "sent"):
+        host_reset(orientation, prior_active, outcome)
     remap(orientation)
     for event in ("camera", "override", "heartbeat", "main_off", "inactive", "expired", "silent", "acc_off", "reset"):
       trial(orientation, event)

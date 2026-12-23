@@ -121,7 +121,7 @@ def build_project(project_name, project, main, extra_flags, *, elf_only=False):
   # Only the WRX development app uses the dedicated buffers and timer.
   # Keep the bootstub, body and ordinary app on their existing flags.
   if project_name == "panda_h7" and wrx_mads_build:
-    env.Append(CPPDEFINES=["WRX_MADS_VALIDATION"])
+    env.Append(CPPDEFINES=["WRX_MADS_VALIDATION", "WRX_MADS_CONTINUITY"])
     env["FW_VERSION"] = app_version
 
   # Build + sign main (aka app)
@@ -157,7 +157,8 @@ wrx_mads_build = os.getenv("WRX_MADS_BUILD") == "1"
 if wrx_mads_build and BUILD_TYPE == "RELEASE":
   raise ValueError("WRX MADS is only available in development builds")
 version = get_version(BUILDER, BUILD_TYPE)
-app_version = version + ("-WRX-MADS" if wrx_mads_build else "")
+# Distinguish the matched development app from earlier WRX firmware.
+app_version = version.removesuffix("-DEBUG") + "-C1-DEBUG-WRX-MADS" if wrx_mads_build else version
 with open("board/obj/version", "w") as f:
   f.write(app_version)
 common_flags += ['-DGITVERSION=\\"$FW_VERSION\\"']

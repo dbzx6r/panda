@@ -22,6 +22,7 @@ typedef struct {
   bool factory_waiting;
   uint8_t factory_src;
   CANPacket_t factory_frame;
+  bool host_submitted;
   bool host_active;
   bool host_stopped_idle;
   bool host_acc;
@@ -118,6 +119,15 @@ static void wrx_discard_waiting(void) {
   }
 }
 
+// An unconfirmed active command may never reach the car. A lost
+// inactive command cannot complete a withdrawal either.
+static void wrx_require_inactive(void) {
+  safety_a.state.wrx_request_prev = false;
+  safety_b.state.wrx_request_prev = false;
+  safety_a.state.wrx_override_pending = true;
+  safety_b.state.wrx_override_pending = true;
+}
+
 static void wrx_before_can_reset(uint8_t num) {
   ENTER_CRITICAL();
   if (wrx_tx.seen && ((num == CAN_NUM_FROM_BUS_NUM(2U)) || (num == CAN_NUM_FROM_BUS_NUM(SUBARU_MAIN_BUS)))) {
@@ -127,6 +137,17 @@ static void wrx_before_can_reset(uint8_t num) {
     wrx_discard_waiting();
   }
   if (wrx_host_monitor.can_num == num) {
+    // A core reset erases the dedicated buffer's status. Check the original
+    // controller before reset, independent of diagnostic counter reads.
+    if (wrx_tx.host_submitted) {
+      FDCAN_GlobalTypeDef *can = CANIF_FROM_CAN_NUM(num);
+      if (((can->TXBRP & WRX_HOST_TX) != 0U) || ((can->TXBTO & WRX_HOST_TX) == 0U)) {
+        mpu_safety_open();
+        wrx_require_inactive();
+        mpu_safety_close();
+      }
+      wrx_tx.host_submitted = false;
+    }
     wrx_observe_tx(&wrx_host_monitor, true);
   }
   if (wrx_factory_monitor.can_num == num) {
@@ -158,15 +179,6 @@ static FDCAN_GlobalTypeDef *wrx_main_can(void) {
 static bool wrx_angle_format(const CANPacket_t *msg) {
   return !msg->extended && !msg->fd && !msg->returned && !msg->rejected && (GET_LEN(msg) == 8U) &&
          (subaru_get_checksum(msg) == subaru_compute_checksum(msg));
-}
-
-// A cancelled active command may never reach the car. A cancelled
-// inactive command cannot complete a withdrawal either.
-static void wrx_require_inactive(void) {
-  safety_a.state.wrx_request_prev = false;
-  safety_b.state.wrx_request_prev = false;
-  safety_a.state.wrx_override_pending = true;
-  safety_b.state.wrx_override_pending = true;
 }
 
 static void wrx_cancel_host(void) {
@@ -346,7 +358,7 @@ static void wrx_camera_rx(const CANPacket_t *msg, bool valid, uint8_t num) {
   }
 }
 
-#ifdef WRX_SHIFT_REPLAY
+#ifdef WRX_SHIFT_ENABLED
 // Use the earlier shift deadline if the safety copies disagree.
 static uint32_t wrx_shift_remaining_us(uint32_t now) {
   const uint32_t elapsed_a = (safety_a.state.wrx_shift == WRX_SHIFT_HELD) ? safety_get_ts_elapsed(now, safety_a.state.wrx_shift_start_ts) : 0U;
@@ -377,7 +389,7 @@ static bool wrx_host_send(CANPacket_t *msg, const WrxAngle *angle) {
       valid = !wrx_tx.recent_edge || (age < safety_get_ts_elapsed(now, wrx_tx.edge_ts));
       const uint32_t until_expiry = WRX_SOURCE_LIMIT_US - age;
       limit = MIN(limit, safety_get_ts_elapsed(now, wrx_tx.camera_ts) + until_expiry);
-#ifdef WRX_SHIFT_REPLAY
+#ifdef WRX_SHIFT_ENABLED
       // Keep TIM2 and the final TX check on the same camera-relative deadline
       // even if both CAN and SPI go silent before the end of the shift.
       if (!acc) {
@@ -414,6 +426,7 @@ static bool wrx_host_send(CANPacket_t *msg, const WrxAngle *angle) {
       safety_b.state.wrx_stopped_repeat = repeat;
       sent = wrx_submit(&wire, false);
       if (sent) {
+        wrx_tx.host_submitted = true;
         wrx_tx.host_stopped_idle = idle;
         wrx_tx.host_active = active;
         wrx_tx.host_acc = safety.wrx_cruise.acc;
