@@ -762,6 +762,48 @@ def overlapping_cancels(flipped):
   print("PASS independent results and repeated cancellation", flipped)
 
 
+def stopped_repeat(flipped, prior_idle, rollback=False):
+  m, p, pack = armed(flipped)
+  host_pack = CANPacker("subaru_global_2017_generated").make_can_msg
+  m.inject(pack("Wheel_Speeds", 1, {}))
+  m.inject(pack("Cruise_Status", 1, {"Clutch_Depressed": 1}))
+  m.inject(pack("WRX_Direction", 1, {f"State_{j}": 3 if j == 4 else 1 for j in range(1, 5)}))
+  if prior_idle:
+    p.can_send(*angle(host_pack, False))
+    assert tx_stats(p, 2).sent == 1
+  m.tick(370000)
+  m.inject(angle(pack, False, 2))
+  m.hold = 2
+  m.tick(389600)
+  p.can_send(*angle(host_pack, False))
+  assert tx_stats(p, 2).pending == 1
+  m.tick(389900)
+  m.inject(angle(pack, False, 2))
+  assert tx_stats(p, 2).cancelled == 1
+  m.inject(pack("Throttle", 0, {"Engine_RPM": 1200}))
+  assert bool(p.health()["controls_allowed_mads"]) == prior_idle
+  if rollback:
+    m.inject(pack("Wheel_Speeds", 1, {"FL": 0.057}))
+    assert not p.health()["controls_allowed_mads"]
+  else:
+    m.inject(pack("WRX_Direction", 1, {f"State_{j}": 1 for j in range(1, 5)}))
+    m.inject(pack("Cruise_Status", 1, {"WRX_Gear_Indicator": 2}))
+    m.inject(pack("Wheel_Speeds", 1, dict.fromkeys(("FL", "FR", "RL", "RR"), 72)))
+    # Retained permission alone cannot clear the pending withdrawal.
+    m.hold = 0
+    send_active(p, angle(host_pack))
+    assert tx_stats(p, 2).submitted == 1 + int(prior_idle)
+    m.tick(409800)
+    m.inject(angle(pack, False, 2))
+    p.can_send(*angle(host_pack, False))
+    assert tx_stats(p, 2).sent == 1 + int(prior_idle)
+    m.tick(429700)
+    m.inject(angle(pack, False, 2))
+    send_active(p, angle(host_pack))
+    assert tx_stats(p, 2).sent == 1 + 2 * int(prior_idle)
+  print("PASS stopped inactive cancellation", flipped, prior_idle, rollback)
+
+
 def lost_status(flipped):
   m, p = configured(flipped)
   pack = CANPacker("subaru_global_2017_generated").make_can_msg
@@ -826,6 +868,9 @@ if __name__ == "__main__":
     cancel_race(orientation)
     completed_before_cancel(orientation)
     overlapping_cancels(orientation)
+    stopped_repeat(orientation, False)
+    stopped_repeat(orientation, True)
+    stopped_repeat(orientation, True, rollback=True)
     lost_status(orientation)
     can_reset(orientation)
     remap(orientation)

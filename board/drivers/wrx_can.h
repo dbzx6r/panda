@@ -23,6 +23,7 @@ typedef struct {
   uint8_t factory_src;
   CANPacket_t factory_frame;
   bool host_active;
+  bool host_stopped_idle;
   bool host_acc;
   uint8_t counter;
   uint32_t camera_ts;
@@ -122,6 +123,7 @@ static void wrx_before_can_reset(uint8_t num) {
   if (wrx_tx.seen && ((num == CAN_NUM_FROM_BUS_NUM(2U)) || (num == CAN_NUM_FROM_BUS_NUM(SUBARU_MAIN_BUS)))) {
     wrx_tx.host_slot = false;
     wrx_tx.read_valid = false;
+    wrx_tx.host_stopped_idle = false;
     wrx_discard_waiting();
   }
   if (wrx_host_monitor.can_num == num) {
@@ -195,6 +197,11 @@ static void wrx_service_factory(void);
 // stateful angle/rate checks on an already admitted packet.
 static void wrx_check_pending(void) {
   const uint32_t now = microsecond_timer_get();
+  if (safety_a.state.vehicle_moving || safety_b.state.vehicle_moving) {
+    wrx_tx.host_stopped_idle = false;
+    safety_a.state.wrx_stopped_repeat = false;
+    safety_b.state.wrx_stopped_repeat = false;
+  }
   if (safety_get_ts_elapsed(now, wrx_tx.read_ts) >= WRX_SOURCE_LIMIT_US) {
     wrx_tx.read_valid = false;
   }
@@ -380,8 +387,16 @@ static bool wrx_host_send(CANPacket_t *msg, const WrxAngle *angle) {
     wrx_tx.host_limit_us = limit;
     MICROSECOND_TIMER->CCR1 = wrx_tx.camera_ts + limit;
     if (safety_tx_hook(&wire)) {
+      // TXBAR clears TXBTO on reuse. Only a completed inactive packet in
+      // this same stop can make the next one a repeat, never a withdrawal.
+      const bool idle = !active && !safety_a.state.vehicle_moving && !safety_b.state.vehicle_moving;
+      const bool repeat = idle && wrx_tx.host_stopped_idle && ((wrx_main_can()->TXBTO & WRX_HOST_TX) != 0U);
+      wrx_tx.host_stopped_idle = false;
+      safety_a.state.wrx_stopped_repeat = repeat;
+      safety_b.state.wrx_stopped_repeat = repeat;
       sent = wrx_submit(&wire, false);
       if (sent) {
+        wrx_tx.host_stopped_idle = idle;
         wrx_tx.host_active = active;
         wrx_tx.host_acc = safety.wrx_cruise.acc;
       }
