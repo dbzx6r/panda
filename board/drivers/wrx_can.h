@@ -346,6 +346,16 @@ static void wrx_camera_rx(const CANPacket_t *msg, bool valid, uint8_t num) {
   }
 }
 
+#ifdef WRX_SHIFT_REPLAY
+// Use the earlier shift deadline if the safety copies disagree.
+static uint32_t wrx_shift_remaining_us(uint32_t now) {
+  const uint32_t elapsed_a = (safety_a.state.wrx_shift == WRX_SHIFT_HELD) ? safety_get_ts_elapsed(now, safety_a.state.wrx_shift_start_ts) : 0U;
+  const uint32_t elapsed_b = (safety_b.state.wrx_shift == WRX_SHIFT_HELD) ? safety_get_ts_elapsed(now, safety_b.state.wrx_shift_start_ts) : 0U;
+  const uint32_t elapsed = MAX(elapsed_a, elapsed_b);
+  return (elapsed < WRX_SHIFT_LIMIT_US) ? WRX_SHIFT_LIMIT_US - elapsed : 0U;
+}
+#endif
+
 static bool wrx_host_send(CANPacket_t *msg, const WrxAngle *angle) {
   bool sent = false;
   mpu_safety_open();
@@ -367,6 +377,14 @@ static bool wrx_host_send(CANPacket_t *msg, const WrxAngle *angle) {
       valid = !wrx_tx.recent_edge || (age < safety_get_ts_elapsed(now, wrx_tx.edge_ts));
       const uint32_t until_expiry = WRX_SOURCE_LIMIT_US - age;
       limit = MIN(limit, safety_get_ts_elapsed(now, wrx_tx.camera_ts) + until_expiry);
+#ifdef WRX_SHIFT_REPLAY
+      // Keep TIM2 and the final TX check on the same camera-relative deadline
+      // even if both CAN and SPI go silent before the end of the shift.
+      if (!acc) {
+        const uint32_t shift_left = wrx_shift_remaining_us(now);
+        limit = MIN(limit, safety_get_ts_elapsed(now, wrx_tx.camera_ts) + shift_left);
+      }
+#endif
     }
   }
   // One decision per read, including a rejection or an inactive withdrawal.
