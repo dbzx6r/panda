@@ -158,7 +158,7 @@ if wrx_mads_build and BUILD_TYPE == "RELEASE":
   raise ValueError("WRX MADS is only available in development builds")
 version = get_version(BUILDER, BUILD_TYPE)
 # Distinguish the matched development app from earlier WRX firmware.
-app_version = version.removesuffix("-DEBUG") + "-C2-DEBUG-WRX-MADS" if wrx_mads_build else version
+app_version = version.removesuffix("-DEBUG") + "-C3-DEBUG-WRX-MADS" if wrx_mads_build else version
 with open("board/obj/version", "w") as f:
   f.write(app_version)
 common_flags += ['-DGITVERSION=\\"$FW_VERSION\\"']

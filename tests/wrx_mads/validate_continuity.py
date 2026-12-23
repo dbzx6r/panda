@@ -6,8 +6,9 @@ The observed transmit results are simulated and do not measure physical response
 """
 from validate_h7 import CANPacker, angle, armed, send_active, tx_stats
 
-# First equal-wheel sample above 3, 10, and 16 mph respectively, in 0.057 km/h units.
-HOLD, ENTRY, SHIFT = 85, 283, 452
+# First equal-wheel samples above 3 and 10 mph in 0.057 km/h units.
+HOLD, ENTRY = 85, 283
+SHIFT = ENTRY
 
 
 class Session:
@@ -146,6 +147,35 @@ def shift(flipped, code):
   print("PASS clutch after launch", flipped, code)
 
 
+def shift_floor(flipped, during):
+  s = Session(flipped)
+  s.frame(ENTRY)
+  s.command(True)
+  # In-gear steering can continue below entry speed. Shift carry cannot.
+  s.frame(SHIFT if during else SHIFT - 1)
+  s.command(True)
+  # frame() delivers the clutch edge before the new wheel sample. An
+  # increase on that sample cannot retroactively qualify the edge.
+  s.frame(SHIFT, gear=0, clutch=True, neutral=True)
+  s.command(during)
+  if during:
+    # A brief dip and recovery between commands must end the hold.
+    s.m.tick(s.ts + 450)
+    s.wheels(SHIFT - 1)
+    s.m.tick(s.ts + 900)
+    s.wheels(SHIFT)
+  s.frame(SHIFT, gear=0, clutch=True, neutral=True)
+  s.command(False)
+  s.frame(SHIFT, gear=0, clutch=True, neutral=True)
+  s.command(True, active=False)
+  s.frame(SHIFT, gear=0, clutch=True, neutral=True)
+  s.command(False)
+  assert s.granted() and not s.p.health()["controls_allowed"]
+  s.frame(SHIFT, gear=2)
+  s.command(True)
+  print("PASS no mid-shift restart after speed drop", "during" if during else "before", "clutch-in", flipped)
+
+
 def pending(flipped, case):
   s = Session(flipped)
   s.stop()
@@ -223,8 +253,10 @@ if __name__ == "__main__":
     for scenario in ("startup", "no_request", "no_witness", "rolling", "in_gear", "connected", "heartbeat", "back_at_entry", "rollback",
                      "main_off", "brake", "held_clutch", "still_neutral", "override", "wheel_moved", "neutral", "clutch"):
       restart(orientation, scenario)
-    for speed in (HOLD, 142, ENTRY - 1, ENTRY, SHIFT - 1, SHIFT, 500, 564, 565, 700):
+    for speed in (HOLD, 142, SHIFT - 1, SHIFT, 451, 452, 500, 564, 565, 700):
       shift(orientation, speed)
+    for during_shift in (False, True):
+      shift_floor(orientation, during_shift)
     for scenario in ("speed", "shift_speed", "shift_brake", "override", "camera", "factory"):
       pending(orientation, scenario)
     acc_owner(orientation)
