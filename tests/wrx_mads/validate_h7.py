@@ -458,7 +458,7 @@ def trial(flipped, event):
     p.send_heartbeat(False, False)
     assert not p.health()["controls_allowed_mads"]
   elif event == "override":
-    m.inject(pack("Steering_Torque", 0, {"Steer_Torque_Sensor": 81}))
+    m.inject(pack("Steering_Torque", 0, {"Steer_Torque_Sensor": 151}))
   elif event == "main_off":
     m.inject(pack("WRX_Cruise_Status", 1, {"Cruise_On": False}))
   elif event == "acc_off":
@@ -737,7 +737,7 @@ def completed_before_cancel(flipped):
   m.hold = 2
   m.finish_before_cancel = True
   send_active(p, angle(CANPacker("subaru_global_2017_generated").make_can_msg))
-  m.inject(pack("Steering_Torque", 0, {"Steer_Torque_Sensor": 81}))
+  m.inject(pack("Steering_Torque", 0, {"Steer_Torque_Sensor": 151}))
   assert tx_stats(p, 2) == TxStats(1, 1, 0, 0, 1, 0, 0, 0, 0)
   print("PASS transmit just before cancellation", flipped)
 

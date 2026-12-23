@@ -311,8 +311,13 @@ def pending(flipped, case):
   s.m.hold = 2
   s.command(True)
   s.m.tick(s.ts + 450)
-  if case == "override":
-    s.m.inject(s.pack("Steering_Torque", 0, {"Steer_Torque_Sensor": 81}))
+  if case == "touch":
+    # The frame already waiting for the bus survives a light touch only.
+    s.m.inject(s.pack("Steering_Torque", 0, {"Steer_Torque_Sensor": 150}))
+    stats = tx_stats(s.p, 2)
+    assert stats.pending == 1 and not stats.cancelled
+  if case in ("override", "touch"):
+    s.m.inject(s.pack("Steering_Torque", 0, {"Steer_Torque_Sensor": 151}))
   elif case == "shift_brake":
     s.m.inject(s.pack("Brake_Status", 1, {"Brake": 1}))
   elif case in ("shift_speed", "speed"):
@@ -341,6 +346,27 @@ def pending(flipped, case):
     s.frame(raw)
     s.command(True)
   print("PASS queued withdrawal", flipped, case)
+
+
+def touch(flipped, torque, acc):
+  s = Session(flipped, acc=acc)
+  s.frame(ENTRY, acc=acc)
+  s.command(True, acc=acc)
+  held = abs(torque) <= 150
+  # frame() is 20 ms, so the sixth sample is 100 ms after the first.
+  for i in range(8):
+    s.frame(ENTRY, torque=torque, acc=acc)
+    s.command(held and i < 5, acc=acc)
+  s.frame(ENTRY, acc=acc)
+  s.command(False, acc=acc)  # an inactive command comes first
+  s.frame(ENTRY, acc=acc)
+  s.command(True, active=False)
+  # A touch cannot start steering, however brief.
+  s.frame(ENTRY, torque=81 if torque > 0 else -81, acc=acc)
+  s.command(False, acc=acc)
+  s.frame(ENTRY, acc=acc)
+  s.command(True, acc=acc)
+  print("PASS brief touch and release", flipped, torque, "ACC" if acc else "independent")
 
 
 def acc_owner(flipped):
@@ -386,8 +412,11 @@ if __name__ == "__main__":
       double_clutch(orientation, scenario)
     for scenario in ("release_deadline", "original_deadline", "second_deadline", "brake", "override", "main_off"):
       pending_release(orientation, scenario)
-    for scenario in ("speed", "shift_speed", "shift_brake", "override", "camera", "factory"):
+    for scenario in ("speed", "shift_speed", "shift_brake", "override", "touch", "camera", "factory"):
       pending(orientation, scenario)
+    for torque in (81, -81, 150, -150, 151, -151):
+      for cruise in (False, True):
+        touch(orientation, torque, cruise)
     acc_owner(orientation)
     lost_history(orientation, False)
     lost_history(orientation, True)
