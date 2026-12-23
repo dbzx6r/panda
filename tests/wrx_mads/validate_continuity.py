@@ -1,0 +1,232 @@
+"""Exercise the WRX development ELF's continuity policy in the H7 emulator.
+
+Run with python tests/wrx_mads/validate_continuity.py <panda_h7/main.elf>.
+Inputs use raw WRX wheel codes, simulated CAN registers, and the SPI sender.
+The observed transmit results are simulated and do not measure physical response.
+"""
+from validate_h7 import CANPacker, angle, armed, send_active, tx_stats
+
+# First equal-wheel sample above 3, 10, and 16 mph respectively, in 0.057 km/h units.
+HOLD, ENTRY, SHIFT = 85, 283, 452
+
+
+class Session:
+  def __init__(self, flipped, acc=False):
+    self.m, self.p, self.pack = armed(flipped, acc)
+    assert not {"wrx_shift_replay_only", "wrx_replay_only"} & self.m.sym.keys()
+    self.host = CANPacker("subaru_global_2017_generated").make_can_msg
+    self.ts = 360_000
+
+  def granted(self):
+    health = self.p.health()
+    for key in ("safety_rx_invalid", "tx_buffer_overflow", "rx_buffer_overflow", "faults", "heartbeat_lost", "safety_rx_checks_invalid", "spi_error_count"):
+      assert not health[key], (key, health)
+    return health["controls_allowed_mads"]
+
+  def wheels(self, raw):
+    msg = self.pack("Wheel_Speeds", 1, dict.fromkeys(("FL", "FR", "RL", "RR"), raw * 0.057))
+    assert all(((int.from_bytes(msg[1], "little") >> offset) & 0x1FFF) == raw for offset in (12, 25, 38, 51))
+    self.m.inject(msg)
+
+  def frame(self, raw, *, gear=1, clutch=False, neutral=False, brake=False, ambiguous=False, main=True, torque=0, acc=False, measured=0):
+    self.ts += 20_000
+    self.m.tick(self.ts)
+    self.p.send_heartbeat(acc, True)
+    for name, bus, values in (
+      ("WRX_Cruise_Status", 1, {"Cruise_On": main}),
+      ("ES_Status", 1, {"Cruise_Activated": acc}),
+      ("ES_Distance", 1, {}),
+      ("Cruise_Status", 1, {"WRX_Gear_Indicator": gear, "Clutch_Depressed": clutch}),
+      ("ES_Brake", 1, {}),
+      ("Brake_Status", 1, {"Brake": brake}),
+      ("WRX_Direction", 1, {f"State_{j}": 3 if ambiguous and j == 4 else 1 for j in range(1, 5)}),
+      ("ES_DashStatus", 2, {"Cruise_On": main, "Display_Own_Car": main}),
+      ("ES_LKAS_State", 2, {}),
+      ("BodyInfo", 0, {}),
+      ("BSD_RCTA", 0, {}),
+      ("Steering_2", 0, {"Steering_Angle": measured}),
+      ("Steering_Torque", 0, {"Steer_Torque_Sensor": torque}),
+      ("Throttle", 0, {"Engine_RPM": 1200, "Neutral": neutral}),
+    ):
+      self.m.inject(self.pack(name, bus, values))
+    self.wheels(raw)
+    self.m.inject(angle(self.pack, False, 2))
+    self.p.can_recv()
+    self.m.tick(self.ts + 100)
+
+  def command(self, accept, *, active=True, acc=False):
+    f = angle(self.host, active)
+    count = len(self.m.order)
+    prior = tx_stats(self.p, 2)
+    if active:
+      send_active(self.p, f, acc)
+    else:
+      self.p.can_send(*f)
+    echoes = [e for e in self.p.can_recv() if e[0] == 0x124 and e[2] >= 128]
+    assert len(echoes) == 1 and echoes[0][2] == (128 if accept else 192), (accept, echoes, self.p.health())
+    assert len(self.m.order) == count + accept
+    stats = tx_stats(self.p, 2)
+    assert stats.submitted == prior.submitted + accept and not stats.unknown
+    if accept:
+      slot, data = self.m.order[-1]
+      assert slot == 2 and bool(data[1] & 16) == active and echoes[0][1] == data
+      assert (stats.pending == 1) if self.m.hold & 2 else (stats.sent == prior.sent + 1)
+
+  def stop(self, *, clutch=True):
+    self.frame(ENTRY)
+    self.command(True)
+    self.frame(ENTRY)
+    self.command(True, active=False)
+    self.frame(0, gear=0, clutch=clutch, neutral=not clutch)
+    assert self.granted()
+
+
+def threshold(flipped):
+  s = Session(flipped)
+  for code in (0, HOLD - 1, HOLD, 142, ENTRY - 1, ENTRY):
+    s.frame(code)
+    s.command(code >= ENTRY)
+  assert s.granted() and not s.p.health()["controls_allowed"]
+  for code, allowed in ((ENTRY - 1, True), (142, True), (HOLD, True), (HOLD - 1, False), (0, False), (HOLD, False), (ENTRY - 1, False), (ENTRY, True)):
+    s.frame(code)
+    s.command(allowed)
+  print("PASS independent entry, hold and withdrawal", flipped)
+
+
+def restart(flipped, case):
+  s = Session(flipped)
+  if case not in ("startup", "no_request", "no_witness", "rolling", "in_gear", "connected"):
+    s.stop(clutch=case != "neutral")
+  else:
+    if case != "startup":
+      s.frame(ENTRY)
+      if case != "no_request":
+        s.command(True)
+      if case != "no_witness":
+        s.frame(ENTRY)
+        s.command(True, active=False)
+    s.frame(int(case == "rolling"), gear=int(case == "in_gear"), clutch=case not in ("connected", "rolling"), neutral=case == "rolling")
+  assert s.granted()
+  if case in ("neutral", "clutch"):
+    for code in (HOLD - 1, HOLD, HOLD - 1):
+      s.frame(code)
+      s.command(code == HOLD)
+  else:
+    if case == "heartbeat":
+      s.p.send_heartbeat(False, False)
+      assert not s.granted()
+    if case == "back_at_entry":
+      s.frame(ENTRY)
+    if case == "rollback":
+      s.frame(0, gear=0, clutch=True, ambiguous=True)
+      assert s.granted()
+    s.frame(HOLD, main=case != "main_off", brake=case == "brake", clutch=case in ("held_clutch", "rollback"), neutral=case == "still_neutral",
+            ambiguous=case == "rollback", torque=81 if case == "override" else 0, measured=30 if case == "wheel_moved" else 0)
+    s.command(False)
+    if case in ("rollback", "main_off"):
+      assert not s.granted()
+  print("PASS qualified stop and restart", flipped, case)
+
+
+def shift(flipped, code):
+  s = Session(flipped)
+  s.stop()
+  s.frame(HOLD)
+  s.command(True)
+  s.frame(code)
+  s.command(True)
+  s.frame(code, gear=0, clutch=True, neutral=True)
+  s.command(code >= SHIFT)
+  assert s.granted() and not s.p.health()["controls_allowed"]
+  if code >= SHIFT:
+    s.frame(code, gear=0, clutch=True, neutral=True)
+    s.command(True)
+    s.frame(code, gear=2)
+    s.command(True)
+  print("PASS clutch after launch", flipped, code)
+
+
+def pending(flipped, case):
+  s = Session(flipped)
+  s.stop()
+  s.frame(HOLD)
+  if case in ("shift_speed", "shift_brake"):
+    s.command(True)
+    s.frame(SHIFT)
+    s.command(True)
+    s.frame(SHIFT, gear=0, clutch=True, neutral=True)
+  s.m.hold = 2
+  s.command(True)
+  s.m.tick(s.ts + 450)
+  if case == "override":
+    s.m.inject(s.pack("Steering_Torque", 0, {"Steer_Torque_Sensor": 81}))
+  elif case == "shift_brake":
+    s.m.inject(s.pack("Brake_Status", 1, {"Brake": 1}))
+  elif case in ("shift_speed", "speed"):
+    s.wheels((SHIFT if case == "shift_speed" else HOLD) - 1)
+  elif case == "camera":
+    s.m.inject(angle(s.pack, False, 2))
+  elif case == "factory":
+    factory = angle(s.pack, True, 2)
+    assert s.m.inject(factory) == [(0x124, factory[1], 0)]
+    assert not s.m.inject(factory)
+    assert tx_stats(s.p, 1).sent == 1
+  else:
+    raise ValueError(case)
+  stats = tx_stats(s.p, 2)
+  assert not stats.pending and stats.cancelled == 1 and not stats.unknown
+  s.m.hold = 0
+  if case == "factory":
+    assert not s.granted()
+  else:
+    raw = SHIFT if case.startswith("shift") else HOLD
+    s.frame(raw)
+    assert s.granted()
+    s.command(False)
+    s.frame(raw)
+    s.command(True, active=False)
+    s.frame(raw)
+    s.command(True)
+  print("PASS queued withdrawal", flipped, case)
+
+
+def acc_owner(flipped):
+  s = Session(flipped, acc=True)
+  for code in (ENTRY - 1, HOLD, HOLD - 1):
+    s.frame(code, acc=True)
+    assert s.p.health()["controls_allowed"]
+    s.command(False)  # Independent source cannot take over from ACC.
+    s.command(True, acc=True)
+  print("PASS ACC retains its own authority", flipped)
+
+
+def lost_history(flipped, acc):
+  s = Session(flipped, acc=acc)
+  s.frame(ENTRY, acc=acc)
+  s.command(True, acc=acc)
+  s.frame(ENTRY - 1, acc=acc)
+  s.command(True, acc=acc)
+  if not acc:
+    s.p.send_heartbeat(False, False)
+    assert not s.granted()
+  s.frame(ENTRY - 1)
+  assert s.granted() and not s.p.health()["controls_allowed"]
+  s.command(False)
+  s.frame(ENTRY)
+  s.command(True)
+  print("PASS prior request cannot carry through", "ACC handoff" if acc else "lost heartbeat", flipped)
+
+
+if __name__ == "__main__":
+  for orientation in (False, True):
+    threshold(orientation)
+    for scenario in ("startup", "no_request", "no_witness", "rolling", "in_gear", "connected", "heartbeat", "back_at_entry", "rollback",
+                     "main_off", "brake", "held_clutch", "still_neutral", "override", "wheel_moved", "neutral", "clutch"):
+      restart(orientation, scenario)
+    for speed in (HOLD, 142, ENTRY - 1, ENTRY, SHIFT - 1, SHIFT, 500, 564, 565, 700):
+      shift(orientation, speed)
+    for scenario in ("speed", "shift_speed", "shift_brake", "override", "camera", "factory"):
+      pending(orientation, scenario)
+    acc_owner(orientation)
+    lost_history(orientation, False)
+    lost_history(orientation, True)
