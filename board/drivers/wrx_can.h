@@ -358,32 +358,6 @@ static void wrx_camera_rx(const CANPacket_t *msg, bool valid, uint8_t num) {
   }
 }
 
-#ifdef WRX_SHIFT_ENABLED
-// The final gear indication may shorten the original shift window, never extend it.
-static uint32_t wrx_shift_copy_remaining_us(const SafetyState *state, uint32_t now) {
-  bool shifting = state->wrx_shift == WRX_SHIFT_HELD;
-#ifdef WRX_MADS_CONTINUITY
-  shifting = shifting || (state->wrx_shift == WRX_SHIFT_SECOND) || (state->wrx_shift == WRX_SHIFT_RELEASE);
-#endif
-  const uint32_t elapsed = shifting ? safety_get_ts_elapsed(now, state->wrx_shift_start_ts) : 0U;
-  uint32_t remaining = (elapsed < WRX_SHIFT_LIMIT_US) ? WRX_SHIFT_LIMIT_US - elapsed : 0U;
-#ifdef WRX_MADS_CONTINUITY
-  if (state->wrx_shift == WRX_SHIFT_RELEASE) {
-    const uint32_t released = safety_get_ts_elapsed(now, state->wrx_shift_release_ts);
-    const uint32_t release_left = (released < WRX_SHIFT_RELEASE_US) ? WRX_SHIFT_RELEASE_US - released : 0U;
-    remaining = MIN(remaining, release_left);
-  }
-#endif
-  return remaining;
-}
-
-static uint32_t wrx_shift_remaining_us(uint32_t now) {
-  const uint32_t remaining_a = wrx_shift_copy_remaining_us(&safety_a.state, now);
-  const uint32_t remaining_b = wrx_shift_copy_remaining_us(&safety_b.state, now);
-  return MIN(remaining_a, remaining_b);
-}
-#endif
-
 static bool wrx_host_send(CANPacket_t *msg, const WrxAngle *angle) {
   bool sent = false;
   mpu_safety_open();
@@ -405,24 +379,6 @@ static bool wrx_host_send(CANPacket_t *msg, const WrxAngle *angle) {
       valid = !wrx_tx.recent_edge || (age < safety_get_ts_elapsed(now, wrx_tx.edge_ts));
       const uint32_t until_expiry = WRX_SOURCE_LIMIT_US - age;
       limit = MIN(limit, safety_get_ts_elapsed(now, wrx_tx.camera_ts) + until_expiry);
-#ifdef WRX_SHIFT_ENABLED
-      // Keep TIM2 and the final TX check on the same camera-relative deadline
-      // even if both CAN and SPI go silent before the end of the shift.
-      if (!acc) {
-#ifdef WRX_MADS_CONTINUITY
-        // Neutral interrupted steering. A new read cannot make an old
-        // source fresh across the second press, even if its owner matches.
-        if (safety_a.state.wrx_shift == WRX_SHIFT_SECOND) {
-          valid = valid && (age < safety_get_ts_elapsed(now, safety_a.state.wrx_shift_release_ts));
-        }
-        if (safety_b.state.wrx_shift == WRX_SHIFT_SECOND) {
-          valid = valid && (age < safety_get_ts_elapsed(now, safety_b.state.wrx_shift_release_ts));
-        }
-#endif
-        const uint32_t shift_left = wrx_shift_remaining_us(now);
-        limit = MIN(limit, safety_get_ts_elapsed(now, wrx_tx.camera_ts) + shift_left);
-      }
-#endif
     }
   }
   // One decision per read, including a rejection or an inactive withdrawal.
