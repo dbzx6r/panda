@@ -96,6 +96,39 @@ def threshold(flipped):
   print("PASS independent entry, hold and withdrawal", flipped)
 
 
+def near_stop(flipped, case):
+  s = Session(flipped)
+  s.frame(ENTRY)
+  s.command(True)
+  s.frame(142)
+  if case == "above_floor":
+    s.command(True, active=False)
+  else:
+    s.command(True)
+    s.frame(HOLD - 1, gear=0, clutch=True)
+    s.command(False)
+    s.frame(1, gear=0, clutch=True)
+    s.command(True, active=False)
+  if case == "main_off":
+    s.frame(HOLD - 1, main=False)
+    assert not s.granted()
+  if case == "rollback":
+    s.frame(HOLD - 1, gear=0, clutch=True, ambiguous=True)
+    assert not s.granted()
+  allowed = case == "resume"
+  s.frame(HOLD, gear=0, clutch=True, brake=case == "brake", torque=81 if case == "override" else 0)
+  s.command(allowed)
+  if case == "resume":
+    s.frame(ENTRY - 1)
+    s.command(True)
+  if case in ("brake", "above_floor"):
+    s.frame(ENTRY - 1)
+    s.command(True, active=False)
+    s.frame(ENTRY - 1)
+    s.command(case == "brake")
+  print("PASS near-stop", flipped, case)
+
+
 def restart(flipped, case):
   s = Session(flipped)
   if case not in ("startup", "no_request", "no_witness", "rolling", "in_gear", "connected"):
@@ -110,7 +143,7 @@ def restart(flipped, case):
         s.command(True, active=False)
     s.frame(int(case == "rolling"), gear=int(case == "in_gear"), clutch=case not in ("connected", "rolling"), neutral=case == "rolling")
   assert s.granted()
-  if case in ("neutral", "clutch"):
+  if case in ("neutral", "clutch", "rolling"):
     for code in (HOLD - 1, HOLD, HOLD - 1):
       s.frame(code)
       s.command(code == HOLD)
@@ -287,6 +320,8 @@ if __name__ == "__main__":
     for scenario in ("startup", "no_request", "no_witness", "rolling", "in_gear", "connected", "heartbeat", "back_at_entry", "rollback",
                      "main_off", "brake", "override", "wheel_moved", "neutral", "clutch"):
       restart(orientation, scenario)
+    for scenario in ("resume", "above_floor", "main_off", "rollback", "brake", "override"):
+      near_stop(orientation, scenario)
     for scenario in ("launch", "slowdown"):
       coast(orientation, scenario)
     long_coast(orientation)
