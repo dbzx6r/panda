@@ -6,8 +6,9 @@ The observed transmit results are simulated and do not measure physical response
 """
 from validate_h7 import CANPacker, angle, armed, send_active, tx_stats
 
-# First equal-wheel samples above 3 and 10 mph in 0.057 km/h units.
-HOLD, ENTRY = 85, 283
+# First equal-wheel sample above 0.3 m/s, and an ordinary 10 mph sample,
+# in 0.057 km/h units.
+FLOOR, ROAD = 19, 283
 # Gear, clutch, neutral. A press, the lever in neutral, coasting with the
 # clutch up, and the delay before the car reports the new gear.
 COASTING = ((3, True, False), (0, True, False), (0, True, True), (0, False, True), (0, False, False))
@@ -76,9 +77,9 @@ class Session:
       assert (stats.pending == 1) if self.m.hold & 2 else (stats.sent == prior.sent + 1)
 
   def stop(self, *, clutch=True):
-    self.frame(ENTRY)
+    self.frame(ROAD)
     self.command(True)
-    self.frame(ENTRY)
+    self.frame(ROAD)
     self.command(True, active=False)
     self.frame(0, gear=0, clutch=clutch, neutral=not clutch)
     assert self.granted()
@@ -86,82 +87,65 @@ class Session:
 
 def threshold(flipped):
   s = Session(flipped)
-  for code in (0, HOLD - 1, HOLD, 142, ENTRY - 1, ENTRY):
+  for code in (0, 1, FLOOR - 1, FLOOR, 85, ROAD, FLOOR, FLOOR - 1, 0, FLOOR, ROAD):
     s.frame(code)
-    s.command(code >= ENTRY)
+    s.command(code >= FLOOR)
   assert s.granted() and not s.p.health()["controls_allowed"]
-  for code, allowed in ((ENTRY - 1, True), (142, True), (HOLD, True), (HOLD - 1, False), (0, False), (HOLD, False), (ENTRY - 1, False), (ENTRY, True)):
-    s.frame(code)
-    s.command(allowed)
   print("PASS independent entry, hold and withdrawal", flipped)
 
 
-def near_stop(flipped, case):
+def low_speed(flipped, case):
+  # One speed starts, holds and restarts steering, whatever came before.
   s = Session(flipped)
-  s.frame(ENTRY)
+  s.frame(ROAD)
   s.command(True)
   s.frame(142)
-  if case == "above_floor":
-    s.command(True, active=False)
-  else:
-    s.command(True)
-    s.frame(HOLD - 1, gear=0, clutch=True)
-    s.command(False)
-    s.frame(1, gear=0, clutch=True)
-    s.command(True, active=False)
-  if case == "main_off":
-    s.frame(HOLD - 1, main=False)
+  s.command(True)
+  s.frame(FLOOR - 1, gear=0, clutch=True)
+  s.command(False)
+  s.frame(1, gear=0, clutch=True)
+  s.command(True, active=False)
+  if case in ("main_off", "rollback"):
+    s.frame(FLOOR - 1, gear=0, clutch=True, main=case != "main_off", ambiguous=case == "rollback")
     assert not s.granted()
-  if case == "rollback":
-    s.frame(HOLD - 1, gear=0, clutch=True, ambiguous=True)
-    assert not s.granted()
-  allowed = case == "resume"
-  s.frame(HOLD, gear=0, clutch=True, brake=case == "brake", torque=81 if case == "override" else 0)
-  s.command(allowed)
-  if case == "resume":
-    s.frame(ENTRY - 1)
-    s.command(True)
-  if case in ("brake", "above_floor"):
-    s.frame(ENTRY - 1)
+  s.frame(FLOOR, gear=0, clutch=True, brake=case == "brake", torque=81 if case == "override" else 0,
+          measured=30 if case == "wheel_moved" else 0)
+  s.command(case == "resume")
+  if case != "resume":
+    s.frame(FLOOR)
     s.command(True, active=False)
-    s.frame(ENTRY - 1)
-    s.command(case == "brake")
-  print("PASS near-stop", flipped, case)
+    s.frame(FLOOR)
+    s.command(case in ("brake", "override", "wheel_moved"))
+  print("PASS low speed", flipped, case)
 
 
 def restart(flipped, case):
   s = Session(flipped)
-  if case not in ("startup", "no_request", "no_witness", "rolling", "in_gear", "connected"):
+  if case not in ("startup", "no_request", "rolling", "in_gear", "connected"):
     s.stop(clutch=case != "neutral")
   else:
     if case != "startup":
-      s.frame(ENTRY)
+      s.frame(ROAD)
       if case != "no_request":
         s.command(True)
-      if case != "no_witness":
-        s.frame(ENTRY)
-        s.command(True, active=False)
+      s.frame(ROAD)
+      s.command(True, active=False)
     s.frame(int(case == "rolling"), gear=int(case == "in_gear"), clutch=case not in ("connected", "rolling"), neutral=case == "rolling")
   assert s.granted()
-  if case in ("neutral", "clutch", "rolling"):
-    for code in (HOLD - 1, HOLD, HOLD - 1):
-      s.frame(code)
-      s.command(code == HOLD)
-  else:
-    if case == "heartbeat":
-      s.p.send_heartbeat(False, False)
-      assert not s.granted()
-    if case == "back_at_entry":
-      s.frame(ENTRY)
-    if case == "rollback":
-      s.frame(0, gear=0, clutch=True, ambiguous=True)
-      assert s.granted()
-    s.frame(HOLD, main=case != "main_off", brake=case == "brake", clutch=case == "rollback",
+  if case == "heartbeat":
+    s.p.send_heartbeat(False, False)
+    assert not s.granted()
+  if case == "rollback":
+    s.frame(0, gear=0, clutch=True, ambiguous=True)
+    assert s.granted()
+  blocked = case in ("rollback", "main_off", "brake", "override", "wheel_moved")
+  for code in (FLOOR - 1, FLOOR, FLOOR - 1):
+    s.frame(code, main=case != "main_off", brake=case == "brake", clutch=case == "rollback",
             ambiguous=case == "rollback", torque=81 if case == "override" else 0, measured=30 if case == "wheel_moved" else 0)
-    s.command(False)
-    if case in ("rollback", "main_off"):
-      assert not s.granted()
-  print("PASS qualified stop and restart", flipped, case)
+    s.command(code == FLOOR and not blocked)
+  if case in ("rollback", "main_off"):
+    assert not s.granted()
+  print("PASS stop and restart", flipped, case)
 
 
 def coast(flipped, case):
@@ -169,23 +153,23 @@ def coast(flipped, case):
   s.stop()
   brake = case != "launch"
   if case == "launch":
-    codes = (HOLD, 142, ENTRY)
+    codes = (FLOOR, 142, ROAD)
   else:
-    s.frame(ENTRY)
+    s.frame(ROAD)
     s.command(True)
-    codes = (1200, 565, ENTRY, ENTRY - 1, HOLD)
+    codes = (1200, 565, ROAD, ROAD - 1, FLOOR)
   for code in codes:
     for gear, clutch, neutral in COASTING:
       s.frame(code, gear=gear, clutch=clutch, neutral=neutral, brake=brake)
       s.command(True)
-  s.frame(HOLD - 1, gear=0, clutch=True, brake=brake)
+  s.frame(FLOOR - 1, gear=0, clutch=True, brake=brake)
   s.command(False)
-  s.frame(HOLD - 1, gear=0, clutch=True, brake=brake)
+  s.frame(FLOOR - 1, gear=0, clutch=True, brake=brake)
   s.command(True, active=False)
   # Braking cannot start steering. Releasing the brake can, with the clutch still in.
-  s.frame(ENTRY, gear=0, clutch=True, brake=True)
+  s.frame(ROAD, gear=0, clutch=True, brake=True)
   s.command(False)
-  s.frame(ENTRY, gear=0, clutch=True)
+  s.frame(ROAD, gear=0, clutch=True)
   s.command(True)
   assert s.granted() and not s.p.health()["controls_allowed"]
   print("PASS steering through brake, clutch and neutral", flipped, case)
@@ -193,18 +177,18 @@ def coast(flipped, case):
 
 def long_coast(flipped):
   s = Session(flipped)
-  s.frame(ENTRY)
+  s.frame(ROAD)
   s.command(True)
   for i in range(250):  # 5 s, past the old shift limit
     gear, clutch, neutral = COASTING[1 + i // 50 % 4]
-    s.frame(ENTRY, gear=gear, clutch=clutch, neutral=neutral, brake=i % 100 < 50)
+    s.frame(ROAD, gear=gear, clutch=clutch, neutral=neutral, brake=i % 100 < 50)
     s.command(True)
   print("PASS no time limit while rolling forward", flipped)
 
 
 def acc_shift(flipped):
   s = Session(flipped, acc=True)
-  s.frame(ENTRY, gear=0, clutch=True, torque=81, acc=True)
+  s.frame(ROAD, gear=0, clutch=True, torque=81, acc=True)
   s.command(False, acc=True)
   print("PASS touch during an ACC shift withdraws", flipped)
 
@@ -212,11 +196,11 @@ def acc_shift(flipped):
 def pending(flipped, case):
   s = Session(flipped)
   s.stop()
-  s.frame(HOLD)
+  s.frame(FLOOR)
   coasting = case.startswith("coast")
   if coasting:
     s.command(True)
-    s.frame(HOLD, gear=0, clutch=True, neutral=True)
+    s.frame(FLOOR, gear=0, clutch=True, neutral=True)
   s.m.hold = 2
   s.command(True)
   s.m.tick(s.ts + 450)
@@ -234,7 +218,7 @@ def pending(flipped, case):
       s.m.inject(s.pack("Cruise_Status", 1, {"WRX_Gear_Indicator": 0, "Clutch_Depressed": 0}))
       stats = tx_stats(s.p, 2)
       assert stats.pending == 1 and not stats.cancelled
-    s.wheels(HOLD - 1)
+    s.wheels(FLOOR - 1)
   elif case in ("coast_rollback", "coast_reverse"):
     if case == "coast_rollback":
       s.m.inject(s.pack("WRX_Direction", 1, {f"State_{j}": 3 for j in range(1, 5)}))
@@ -255,7 +239,7 @@ def pending(flipped, case):
   if case in ("factory", "coast_rollback", "coast_reverse"):
     assert not s.granted()
   else:
-    raw = ENTRY if coasting else HOLD
+    raw = ROAD if coasting else FLOOR
     s.frame(raw)
     assert s.granted()
     s.command(False)
@@ -268,28 +252,28 @@ def pending(flipped, case):
 
 def touch(flipped, torque, acc):
   s = Session(flipped, acc=acc)
-  s.frame(ENTRY, acc=acc)
+  s.frame(ROAD, acc=acc)
   s.command(True, acc=acc)
   held = abs(torque) <= 150
   # frame() is 20 ms, so the sixth sample is 100 ms after the first.
   for i in range(8):
-    s.frame(ENTRY, torque=torque, acc=acc)
+    s.frame(ROAD, torque=torque, acc=acc)
     s.command(held and i < 5, acc=acc)
-  s.frame(ENTRY, acc=acc)
+  s.frame(ROAD, acc=acc)
   s.command(False, acc=acc)  # an inactive command comes first
-  s.frame(ENTRY, acc=acc)
+  s.frame(ROAD, acc=acc)
   s.command(True, active=False)
   # A touch cannot start steering, however brief.
-  s.frame(ENTRY, torque=81 if torque > 0 else -81, acc=acc)
+  s.frame(ROAD, torque=81 if torque > 0 else -81, acc=acc)
   s.command(False, acc=acc)
-  s.frame(ENTRY, acc=acc)
+  s.frame(ROAD, acc=acc)
   s.command(True, acc=acc)
   print("PASS brief touch and release", flipped, torque, "ACC" if acc else "independent")
 
 
 def acc_owner(flipped):
   s = Session(flipped, acc=True)
-  for code in (ENTRY - 1, HOLD, HOLD - 1):
+  for code in (ROAD - 1, FLOOR, FLOOR - 1):
     s.frame(code, acc=True)
     assert s.p.health()["controls_allowed"]
     s.command(False)  # Independent source cannot take over from ACC.
@@ -299,29 +283,29 @@ def acc_owner(flipped):
 
 def lost_history(flipped, acc):
   s = Session(flipped, acc=acc)
-  s.frame(ENTRY, acc=acc)
-  s.command(True, acc=acc)
-  s.frame(ENTRY - 1, acc=acc)
+  s.frame(ROAD, acc=acc)
   s.command(True, acc=acc)
   if not acc:
     s.p.send_heartbeat(False, False)
     assert not s.granted()
-  s.frame(ENTRY - 1)
+    s.command(False)
+  # Neither a former grant nor ACC can start steering with the brake held.
+  s.frame(ROAD, brake=not acc)
   assert s.granted() and not s.p.health()["controls_allowed"]
-  s.command(False)
-  s.frame(ENTRY)
+  s.command(acc)
+  s.frame(ROAD)
   s.command(True)
-  print("PASS prior request cannot carry through", "ACC handoff" if acc else "lost heartbeat", flipped)
+  print("PASS return after", "ACC handoff" if acc else "lost heartbeat", flipped)
 
 
 if __name__ == "__main__":
   for orientation in (False, True):
     threshold(orientation)
-    for scenario in ("startup", "no_request", "no_witness", "rolling", "in_gear", "connected", "heartbeat", "back_at_entry", "rollback",
+    for scenario in ("startup", "no_request", "rolling", "in_gear", "connected", "heartbeat", "rollback",
                      "main_off", "brake", "override", "wheel_moved", "neutral", "clutch"):
       restart(orientation, scenario)
-    for scenario in ("resume", "above_floor", "main_off", "rollback", "brake", "override"):
-      near_stop(orientation, scenario)
+    for scenario in ("resume", "main_off", "rollback", "brake", "override", "wheel_moved"):
+      low_speed(orientation, scenario)
     for scenario in ("launch", "slowdown"):
       coast(orientation, scenario)
     long_coast(orientation)

@@ -157,7 +157,7 @@ base_project_h7 = {
 wrx_mads_build = BUILD_TYPE != "RELEASE"
 version = get_version(BUILDER, BUILD_TYPE)
 # Distinguish the matched development app from earlier WRX firmware.
-app_version = version.removesuffix("-DEBUG") + "-C7-DEBUG-WRX-MADS" if wrx_mads_build else version
+app_version = version.removesuffix("-DEBUG") + "-C8-DEBUG-WRX-MADS" if wrx_mads_build else version
 with open("board/obj/version", "w") as f:
   f.write(app_version)
 common_flags += ['-DGITVERSION=\\"$FW_VERSION\\"']
