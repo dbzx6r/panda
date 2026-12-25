@@ -314,6 +314,19 @@ static void wrx_service_factory(void) {
   }
 }
 
+// With the car's LKAS setting on, openpilot owns the steering and the camera's
+// own request must not take the slot. Both safety copies must agree.
+static bool wrx_camera_request_dropped(void) {
+  bool dropped = false;
+#ifdef WRX_MADS_CONTINUITY
+  current_copy = &safety_b;
+  const bool expected_b = wrx_lkas_request_expected();
+  current_copy = &safety_a;
+  dropped = expected_b && wrx_lkas_request_expected();
+#endif
+  return dropped;
+}
+
 // Process the actual camera payload in the RX interrupt. The generic
 // address-only forwarding hook continues to block 0x124.
 static void wrx_camera_rx(const CANPacket_t *msg, bool valid, uint8_t num) {
@@ -345,7 +358,13 @@ static void wrx_camera_rx(const CANPacket_t *msg, bool valid, uint8_t num) {
   wrx_tx.counter = counter;
   wrx_tx.camera_ts = safety_ts;
   const bool request = GET_BIT(msg, 12U);
-  const bool forward = request || wrx_tx.factory_active;  // include the factory withdrawal
+  const bool dropped = request && wrx_camera_request_dropped();
+  if (dropped && wrx_tx.factory_active) {
+    // The camera was steering until now. Release the rack before openpilot starts.
+    wrx_tx.factory_active = false;
+    wrx_require_inactive();
+  }
+  const bool forward = !dropped && (request || wrx_tx.factory_active);  // include the factory withdrawal
   if (forward) {
     MICROSECOND_TIMER->CCR1 = wrx_tx.camera_ts + WRX_CAMERA_PERIOD_US;
     wrx_tx.factory_active = true;

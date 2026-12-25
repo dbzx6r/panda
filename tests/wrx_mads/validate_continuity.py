@@ -32,7 +32,8 @@ class Session:
     assert all(((int.from_bytes(msg[1], "little") >> offset) & 0x1FFF) == raw for offset in (12, 25, 38, 51))
     self.m.inject(msg)
 
-  def frame(self, raw, *, gear=1, clutch=False, neutral=False, brake=False, ambiguous=False, main=True, torque=0, acc=False, measured=0, gap=20_000):
+  def frame(self, raw, *, gear=1, clutch=False, neutral=False, brake=False, ambiguous=False, main=True, torque=0, acc=False, measured=0, gap=20_000,
+            lkas=0, camera=False):
     self.ts += gap
     self.m.tick(self.ts)
     self.p.send_heartbeat(acc, True)
@@ -45,7 +46,7 @@ class Session:
       ("Brake_Status", 1, {"Brake": brake}),
       ("WRX_Direction", 1, {f"State_{j}": 3 if ambiguous and j == 4 else 1 for j in range(1, 5)}),
       ("ES_DashStatus", 2, {"Cruise_On": main, "Display_Own_Car": main}),
-      ("ES_LKAS_State", 2, {}),
+      ("ES_LKAS_State", 2, {"LKAS_Dash_State": lkas}),
       ("BodyInfo", 0, {}),
       ("BSD_RCTA", 0, {}),
       ("Steering_2", 0, {"Steering_Angle": measured}),
@@ -54,7 +55,7 @@ class Session:
     ):
       self.m.inject(self.pack(name, bus, values))
     self.wheels(raw)
-    self.m.inject(angle(self.pack, False, 2))
+    self.forwarded = self.m.inject(angle(self.pack, camera, 2))
     self.p.can_recv()
     self.m.tick(self.ts + 100)
 
@@ -298,6 +299,50 @@ def lost_history(flipped, acc):
   print("PASS return after", "ACC handoff" if acc else "lost heartbeat", flipped)
 
 
+def camera_steering(flipped):
+  # With LKAS on and ACC set, the camera keeps asking to steer. It never may.
+  s = Session(flipped, acc=True)
+  s.frame(ROAD, acc=True, lkas=1)
+  s.command(True, acc=True)
+  for _ in range(150):  # longer than the time limit after switching off
+    s.frame(ROAD, acc=True, lkas=2, camera=True)
+    assert not s.forwarded
+    s.command(True, acc=True)
+  # A driver override releases the wheel. The camera must not take it then either.
+  for _ in range(10):
+    s.frame(ROAD, acc=True, lkas=2, camera=True, torque=200)
+    assert not s.forwarded
+    s.command(True, active=False)
+  s.frame(ROAD, acc=True, lkas=2, camera=True)
+  s.command(True, acc=True)
+  # Switched off: openpilot is refused at once and the camera's last requests are dropped.
+  for _ in range(50):
+    s.frame(ROAD, acc=True, lkas=0, camera=True)
+    assert not s.forwarded
+    s.command(True, active=False)
+  s.frame(ROAD, acc=True, lkas=0)
+  s.command(False, acc=True)
+  assert tx_stats(s.p, 1).submitted == 0
+  print("PASS camera steering dropped with LKAS on", flipped)
+
+
+def camera_unexpected(flipped):
+  # Without the setting, the camera still wins and openpilot is refused.
+  s = Session(flipped, acc=True)
+  for lkas, count in ((0, 5), (2, 1)):
+    for _ in range(count):
+      s.frame(ROAD, acc=True, lkas=lkas, camera=True)
+      assert bool(s.forwarded) == (lkas == 0)
+      if lkas == 0:
+        s.command(False, active=False)
+  # Taking over from the camera needs a release first.
+  s.command(False, acc=True)
+  s.frame(ROAD, acc=True, lkas=2, camera=True)
+  assert not s.forwarded
+  s.command(True, active=False)
+  print("PASS camera steering without LKAS", flipped)
+
+
 if __name__ == "__main__":
   for orientation in (False, True):
     threshold(orientation)
@@ -316,5 +361,7 @@ if __name__ == "__main__":
       for cruise in (False, True):
         touch(orientation, torque, cruise)
     acc_owner(orientation)
+    camera_steering(orientation)
+    camera_unexpected(orientation)
     lost_history(orientation, False)
     lost_history(orientation, True)
